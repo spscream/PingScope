@@ -495,6 +495,30 @@ final class ICMPTests: XCTestCase {
         )
     }
 
+    func testTraceTimeExceededMatchesEmbeddedEcho() {
+        var packet = [UInt8](repeating: 0, count: 8 + 24 + 8)
+        packet[0] = 11
+        packet[8] = 0x46
+        let embedded = echo(type: 8, identifier: 0xABCD, sequence: 0x0005)
+        packet.replaceSubrange(32..<40, with: embedded.prefix(8))
+        XCTAssertEqual(
+            classifyICMPTrace(packet, ipv6: false, identifier: 0xABCD, sequence: 0x0005),
+            .timeExceeded
+        )
+    }
+
+    func testTraceUnreachableIsHopResponseNotIgnore() {
+        var packet = [UInt8](repeating: 0, count: 8 + 24 + 8)
+        packet[0] = 3
+        packet[8] = 0x46
+        let embedded = echo(type: 8, identifier: 0xBEEF, sequence: 0x0002)
+        packet.replaceSubrange(32..<40, with: embedded.prefix(8))
+        XCTAssertEqual(
+            classifyICMPTrace(packet, ipv6: false, identifier: 0xBEEF, sequence: 0x0002),
+            .unreachableHop
+        )
+    }
+
     func testV6UnreachableMatchesEmbeddedEchoAfter40ByteHeader() {
         var packet = [UInt8](repeating: 0, count: 8 + 40 + 8)
         packet[0] = 1
