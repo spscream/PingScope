@@ -507,6 +507,55 @@ final class ICMPTests: XCTestCase {
         )
     }
 
+    /// Darwin `recvfrom` на SOCK_DGRAM IPPROTO_ICMP для IPv4 отдаёт буфер с внешним IP-заголовком.
+    func testTraceTimeExceededDarwinOuterIPv4Header() {
+        let outerIPLen = 20
+        let icmpOff = outerIPLen
+        var packet = [UInt8](repeating: 0, count: outerIPLen + 8 + 20 + 8)
+        packet[0] = 0x45
+        packet[9] = 1
+        packet[icmpOff] = 11
+        packet[icmpOff + 8] = 0x45
+        let embedded = echo(type: 8, identifier: 0xABCD, sequence: 0x0005)
+        let echoOff = icmpOff + 8 + 20
+        packet.replaceSubrange(echoOff..<(echoOff + 8), with: embedded.prefix(8))
+        XCTAssertEqual(
+            ipv4EmbeddedEchoOffset(in: packet, count: packet.count, icmpOffset: icmpOff),
+            echoOff
+        )
+        XCTAssertEqual(
+            classifyICMPTrace(packet, ipv6: false, identifier: 0xABCD, sequence: 0x0005),
+            .timeExceeded
+        )
+    }
+
+    func testTTLNotAppliedGuard() {
+        XCTAssertTrue(
+            RouteTraceMarking.shouldFlagTTLNotApplied(
+                hop: 1,
+                responderAddress: "5.255.255.242",
+                rttMs: 245,
+                destinationAddress: "5.255.255.242"
+            )
+        )
+        XCTAssertFalse(
+            RouteTraceMarking.shouldFlagTTLNotApplied(
+                hop: 1,
+                responderAddress: "192.168.1.1",
+                rttMs: 2,
+                destinationAddress: "192.168.1.1"
+            )
+        )
+        XCTAssertFalse(
+            RouteTraceMarking.shouldFlagTTLNotApplied(
+                hop: 2,
+                responderAddress: "5.255.255.242",
+                rttMs: 245,
+                destinationAddress: "5.255.255.242"
+            )
+        )
+    }
+
     func testTraceUnreachableIsHopResponseNotIgnore() {
         var packet = [UInt8](repeating: 0, count: 8 + 24 + 8)
         packet[0] = 3

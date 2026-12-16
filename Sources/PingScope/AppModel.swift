@@ -255,7 +255,8 @@ final class AppModel: ObservableObject {
     private func handleRouteEvent(_ event: RouteTraceEngineEvent, for hostID: UUID) {
         guard routeHost?.hostID == hostID else { return }
         switch event {
-        case .resolvedTarget:
+        case .resolvedTarget(let address):
+            routeTable.noteResolvedDestination(address)
             if routeStatusMessage?.contains("имя") == true || routeStatusMessage?.contains("адрес") == true {
                 routeStatusMessage = nil
             }
@@ -263,6 +264,22 @@ final class AppModel: ObservableObject {
             routeTable.apply(hop: hop, result: result)
             refreshRoutePresentation()
         case .destinationReached(let hop):
+            if let record = routeTable.hops.first(where: { $0.hop == hop }),
+               let responder = record.address,
+               let rtt = record.lastRTTMs,
+               RouteTraceMarking.shouldFlagTTLNotApplied(
+                   hop: hop,
+                   responderAddress: responder,
+                   rttMs: rtt,
+                   destinationAddress: routeTable.resolvedDestinationAddress
+               )
+            {
+                routeTable.clearHop(hop)
+                routeStatusMessage =
+                    "TTL не применён: хоп 1 ответил как цель (~\(Int(rtt)) мс). Проверьте IP_TTL / права ICMP."
+                refreshRoutePresentation()
+                break
+            }
             routeTable.noteDestinationEcho(at: hop)
             refreshRoutePresentation()
         case .statusMessage(let message):

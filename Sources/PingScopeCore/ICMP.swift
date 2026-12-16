@@ -83,6 +83,16 @@ public enum ICMPTraceKind: Equatable, Sendable {
     case ignore
 }
 
+/// Смещение до 8 байт ICMP echo (type/id/seq) внутри IPv4 ICMP error (11/3) после заголовка ICMP.
+public func ipv4EmbeddedEchoOffset(in buffer: [UInt8], count: Int, icmpOffset: Int) -> Int? {
+    guard icmpOffset >= 0, count >= icmpOffset + 8 else { return nil }
+    let inner = icmpOffset + 8
+    guard count > inner, buffer[inner] >> 4 == 4 else { return nil }
+    let header = Int(buffer[inner] & 0x0F) * 4
+    guard header >= 20, inner + header + 8 <= count else { return nil }
+    return inner + header
+}
+
 /// Разбор ICMP-ответа для трассировки: echo reply, time exceeded и destination unreachable
 /// с совпавшим вложенным echo.
 public func classifyICMPTrace(
@@ -117,18 +127,16 @@ public func classifyICMPTrace(
                 return matches(at: offset) ? .reply : .ignore
             }
             if type == 11 {
-                let inner = offset + 8
-                guard count > inner, buffer[inner] >> 4 == 4 else { return .ignore }
-                let header = Int(buffer[inner] & 0x0F) * 4
-                guard header >= 20 else { return .ignore }
-                return matches(at: inner + header) ? .timeExceeded : .ignore
+                guard let echoOffset = ipv4EmbeddedEchoOffset(in: buffer, count: count, icmpOffset: offset) else {
+                    return .ignore
+                }
+                return matches(at: echoOffset) ? .timeExceeded : .ignore
             }
             if type == 3 {
-                let inner = offset + 8
-                guard count > inner, buffer[inner] >> 4 == 4 else { return .ignore }
-                let header = Int(buffer[inner] & 0x0F) * 4
-                guard header >= 20 else { return .ignore }
-                return matches(at: inner + header) ? .unreachableHop : .ignore
+                guard let echoOffset = ipv4EmbeddedEchoOffset(in: buffer, count: count, icmpOffset: offset) else {
+                    return .ignore
+                }
+                return matches(at: echoOffset) ? .unreachableHop : .ignore
             }
         }
         return .ignore

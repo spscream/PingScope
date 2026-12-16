@@ -68,20 +68,24 @@ func configureICMPv6Checksum(_ fd: Int32) {
 }
 #endif
 
-func setIPv6HopLimit(_ fd: Int32, hop: Int) {
-    var hops = Int32(hop)
+/// `0` при успехе, иначе `-1` и выставлен `errno`.
+func setIPv6HopLimit(_ fd: Int32, hop: Int) -> Int32 {
+    var hops = Int32(min(hop, 255))
     #if canImport(Glibc) && !canImport(Darwin)
-    _ = setsockopt(fd, Int32(IPPROTO_IPV6), Int32(IPV6_UNICAST_HOPS), &hops, socklen_t(MemoryLayout.size(ofValue: hops)))
+    return setsockopt(fd, Int32(IPPROTO_IPV6), Int32(IPV6_UNICAST_HOPS), &hops, socklen_t(MemoryLayout.size(ofValue: hops)))
     #else
-    _ = setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &hops, socklen_t(MemoryLayout.size(ofValue: hops)))
+    return setsockopt(fd, IPPROTO_IPV6, IPV6_UNICAST_HOPS, &hops, socklen_t(MemoryLayout.size(ofValue: hops)))
     #endif
 }
 
-func setIPv4TTL(_ fd: Int32, hop: Int) {
-    var ttl = UInt8(min(hop, 255))
+/// Linux принимает `unsigned char` для `IP_TTL`, Darwin — `int` (иначе `EINVAL`).
+/// `0` при успехе, иначе `-1` и выставлен `errno`.
+func setIPv4TTL(_ fd: Int32, hop: Int) -> Int32 {
     #if canImport(Glibc) && !canImport(Darwin)
-    _ = setsockopt(fd, Int32(IPPROTO_IP), Int32(IP_TTL), &ttl, socklen_t(MemoryLayout.size(ofValue: ttl)))
+    var ttl = UInt8(min(hop, 255))
+    return setsockopt(fd, Int32(IPPROTO_IP), Int32(IP_TTL), &ttl, socklen_t(MemoryLayout.size(ofValue: ttl)))
     #else
-    _ = setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, socklen_t(MemoryLayout.size(ofValue: ttl)))
+    var ttl = Int32(min(hop, 255))
+    return setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, socklen_t(MemoryLayout.size(ofValue: ttl)))
     #endif
 }

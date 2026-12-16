@@ -93,9 +93,27 @@ public struct RouteHopRow: Equatable, Sendable, Identifiable {
 }
 
 public enum RouteTraceMarking {
-     public static let measuredProbeMinimum = 3
+    public static let measuredProbeMinimum = 3
     public static let breakLossThresholdPercent = 20.0
     public static let sagMinimumJumpMs = 40.0
+    /// Echo reply на TTL=1 с RTT выше этого — почти наверняка `IP_TTL` не применился.
+    public static let hop1DestinationEchoMaxLANMs = 50.0
+
+    /// Первый хоп вернул echo reply с адресом цели и «дальним» RTT — трассировка бесполезна.
+    public static func shouldFlagTTLNotApplied(
+        hop: Int,
+        responderAddress: String,
+        rttMs: Double,
+        destinationAddress: String?
+    ) -> Bool {
+        guard hop == 1, rttMs > hop1DestinationEchoMaxLANMs else { return false }
+        guard let destinationAddress else { return true }
+        return normalizedRouteAddress(responderAddress) == normalizedRouteAddress(destinationAddress)
+    }
+
+    private static func normalizedRouteAddress(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
 
     public static func rows(from hops: [RouteHopRecord], destinationEchoReceived: Bool) -> [RouteHopRow] {
         let sorted = hops.sorted { $0.hop < $1.hop }
@@ -183,6 +201,7 @@ public struct RouteTraceTable: Equatable, Sendable {
     public private(set) var hops: [RouteHopRecord]
     public private(set) var destinationEchoReceived: Bool
     public private(set) var destinationTTL: Int?
+    public private(set) var resolvedDestinationAddress: String?
     public private(set) var roundCount: Int
     public static let maxHops = 30
 
@@ -190,6 +209,7 @@ public struct RouteTraceTable: Equatable, Sendable {
         hops = [RouteHopRecord(hop: 1)]
         destinationEchoReceived = false
         destinationTTL = nil
+        resolvedDestinationAddress = nil
         roundCount = 0
     }
 
@@ -199,6 +219,10 @@ public struct RouteTraceTable: Equatable, Sendable {
 
     public var activeHopCount: Int {
         hops.count
+    }
+
+    public mutating func noteResolvedDestination(_ address: String) {
+        resolvedDestinationAddress = address
     }
 
     public mutating func noteDestinationEcho(at ttl: Int) {
@@ -211,6 +235,13 @@ public struct RouteTraceTable: Equatable, Sendable {
         if let limit = destinationTTL {
             hops.removeAll { $0.hop > limit }
         }
+    }
+
+    /// Сброс ответов на хопе после диагностики «TTL не применён».
+    public mutating func clearHop(_ hop: Int) {
+        ensureHop(hop)
+        guard let index = hops.firstIndex(where: { $0.hop == hop }) else { return }
+        hops[index] = RouteHopRecord(hop: hop)
     }
 
     /// Пробы, которые нужно отправить в начале круга.

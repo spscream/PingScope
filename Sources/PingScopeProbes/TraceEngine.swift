@@ -244,6 +244,8 @@ private enum TraceProbe {
     ) -> TraceProbeResult {
         let ipv6 = endpoint.family == AF_INET6
         let proto = icmpProtocol(ipv6: ipv6)
+        // macOS: непривилегированный SOCK_DGRAM + IPPROTO_ICMP принимает echo reply и
+        // ICMP Time Exceeded (type 11) при успешном IP_TTL; без int-размера TTL ядро игнорирует hop limit.
         let fd = openDatagramSocket(family: endpoint.family, protocolNumber: proto)
         if fd < 0 {
             return .socketError("Маршрут без ICMP-сокета недоступен: \(posixMessage(errno))")
@@ -253,9 +255,13 @@ private enum TraceProbe {
         setsockoptIgnoreSIGPipe(fd)
         if ipv6 {
             configureICMPv6Checksum(fd)
-            setIPv6HopLimit(fd, hop: hop)
+            if setIPv6HopLimit(fd, hop: hop) != 0 {
+                return .socketError("IPV6_UNICAST_HOPS: \(posixMessage(errno))")
+            }
         } else {
-            setIPv4TTL(fd, hop: hop)
+            if setIPv4TTL(fd, hop: hop) != 0 {
+                return .socketError("IP_TTL: \(posixMessage(errno))")
+            }
         }
         applyReceiveTimeout(fd, timeout)
 
