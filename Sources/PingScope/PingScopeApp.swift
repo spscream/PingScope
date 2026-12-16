@@ -8,6 +8,7 @@ struct PingScopeApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
+                .environmentObject(model.charts)
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 980, minHeight: 640)
         }

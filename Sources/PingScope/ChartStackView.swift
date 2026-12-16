@@ -4,6 +4,7 @@ import PingScopeCore
 
 struct ChartStackView: View {
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var charts: ChartState
     @State private var hoverToken = 0
 
     var body: some View {
@@ -33,8 +34,8 @@ struct ChartStackView: View {
     }
 
     private var xDomain: ClosedRange<Date> {
-        let start = model.windowStart
-        let end = model.windowEnd
+        let start = charts.windowStart
+        let end = charts.windowEnd
         if end > start { return start...end }
         return start...start.addingTimeInterval(1)
     }
@@ -50,11 +51,7 @@ struct ChartStackView: View {
 
     private func lane(domain: ClosedRange<Date>) -> some View {
         let groups = model.config.groups
-        let spans = Analysis.laneSpans(
-            groups: groups,
-            samples: model.samplesByHost.values.flatMap { $0 },
-            interval: model.config.intervalSeconds
-        )
+        let spans = charts.snapshot.laneSpans
         return HStack(spacing: 0) {
             VStack(spacing: 0) {
                 ForEach(groups) { group in
@@ -98,13 +95,12 @@ struct ChartStackView: View {
     }
 
     private func hostRow(_ host: ProbeHost, domain: ClosedRange<Date>) -> some View {
-        let samples = model.samplesByHost[host.id] ?? []
-        let series = Analysis.latencySeries(for: samples, interval: model.config.intervalSeconds)
-        let bands = Analysis.lossBands(for: samples, interval: model.config.intervalSeconds)
-        let values = series.flatMap { $0.points.map(\.rttMs) }
-        let yDomain = Analysis.yDomain(for: values)
-        let caption = values.isEmpty ? (bands.isEmpty ? "нет данных" : "нет ответа") : Analysis.yLabel(for: values)
+        let data = charts.snapshot.hosts[host.id] ?? .empty
+        let yDomain = data.yDomain
+        let caption = data.yCaption
         let color = Color(hex: host.colorHex)
+        let isEmpty = data.lossSpans.isEmpty
+            && (data.usesRawSeries ? data.rawLatencySeries.isEmpty : data.rttBuckets.isEmpty)
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -123,7 +119,7 @@ struct ChartStackView: View {
             .padding(.leading, 10)
             .frame(width: Theme.labelWidth, alignment: .leading)
             Chart {
-                ForEach(bands) { band in
+                ForEach(data.lossSpans) { band in
                     RectangleMark(
                         xStart: .value("Начало", band.start),
                         xEnd: .value("Конец", band.end),
@@ -132,19 +128,44 @@ struct ChartStackView: View {
                     )
                     .foregroundStyle(Theme.loss.opacity(0.78))
                 }
-                ForEach(series) { segment in
-                    if segment.points.count == 1, let point = segment.points.first {
-                        PointMark(
-                            x: .value("Время", point.time),
-                            y: .value("Задержка", point.rttMs)
+                if data.usesRawSeries {
+                    ForEach(data.rawLatencySeries) { segment in
+                        if segment.points.count == 1, let point = segment.points.first {
+                            PointMark(
+                                x: .value("Время", point.time),
+                                y: .value("Задержка", point.rttMs)
+                            )
+                            .foregroundStyle(color)
+                            .symbolSize(28)
+                        } else {
+                            ForEach(segment.points) { point in
+                                LineMark(
+                                    x: .value("Время", point.time),
+                                    y: .value("Задержка", point.rttMs),
+                                    series: .value("Серия", segment.id)
+                                )
+                                .foregroundStyle(color)
+                                .lineStyle(StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+                                .interpolationMethod(.linear)
+                            }
+                        }
+                    }
+                } else {
+                    ForEach(data.rttBuckets) { bucket in
+                        AreaMark(
+                            xStart: .value("Начало", bucket.start),
+                            xEnd: .value("Конец", bucket.end),
+                            yStart: .value("Мин", bucket.minMs),
+                            yEnd: .value("Макс", bucket.maxMs)
                         )
-                        .foregroundStyle(color)
-                        .symbolSize(28)
-                    } else {
+                        .foregroundStyle(color.opacity(0.22))
+                        .interpolationMethod(.linear)
+                    }
+                    ForEach(data.rttAvgSeries) { segment in
                         ForEach(segment.points) { point in
                             LineMark(
                                 x: .value("Время", point.time),
-                                y: .value("Задержка", point.rttMs),
+                                y: .value("Средн", point.rttMs),
                                 series: .value("Серия", segment.id)
                             )
                             .foregroundStyle(color)
@@ -167,7 +188,7 @@ struct ChartStackView: View {
                 ChartHoverLayer(proxy: proxy, token: $hoverToken)
             }
             .overlay {
-                if values.isEmpty && bands.isEmpty {
+                if isEmpty {
                     Text("нет данных")
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.secondary)
@@ -187,9 +208,9 @@ struct ChartStackView: View {
     }
 
     private var axis: some View {
-        let dates = Analysis.axisDates(from: model.windowStart, to: model.windowEnd, count: 5)
+        let dates = Analysis.axisDates(from: charts.windowStart, to: charts.windowEnd, count: 5)
         return GeometryReader { geometry in
-            let minX = model.plotWidth > 1 ? model.plotMinX : Theme.labelWidth
+            let minX = model.plotMinX > 1 ? model.plotMinX : Theme.labelWidth
             let width = model.plotWidth > 1 ? model.plotWidth : max(geometry.size.width - Theme.labelWidth, 1)
             let inset = min(28, width * 0.06)
             ForEach(Array(dates.enumerated()), id: \.offset) { index, date in
@@ -206,8 +227,8 @@ struct ChartStackView: View {
     @ViewBuilder
     private func crosshair(in size: CGSize) -> some View {
         if let summary = model.hoverSummary, model.plotWidth > 1 {
-            let span = model.windowEnd.timeIntervalSince(model.windowStart)
-            let fraction = span > 0 ? summary.tick.timeIntervalSince(model.windowStart) / span : 0
+            let span = charts.windowEnd.timeIntervalSince(charts.windowStart)
+            let fraction = span > 0 ? summary.tick.timeIntervalSince(charts.windowStart) / span : 0
             let x = model.plotMinX + model.plotWidth * CGFloat(min(max(fraction, 0), 1))
             let tooltipWidth: CGFloat = 220
             let leading = min(max(8, x + 14), max(8, size.width - tooltipWidth - 8))

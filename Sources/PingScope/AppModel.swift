@@ -9,6 +9,7 @@ import PingScopeProbes
 final class AppModel: ObservableObject {
     @Published var config: AppConfig
     @Published private(set) var samplesByHost: [UUID: [Sample]] = [:]
+    let charts = ChartState()
     @Published private(set) var events: [LogEvent] = []
     @Published var isRunning: Bool
     @Published var displayNow: Date
@@ -65,6 +66,7 @@ final class AppModel: ObservableObject {
             self.banner = nil
             self.samplesByHost = [:]
             replaceSamples(made.samples)
+            publishChartSnapshot(immediate: true)
             return
         }
 
@@ -141,7 +143,9 @@ final class AppModel: ObservableObject {
     func setWindow(_ window: TimeWindow) {
         config.window = window
         persistConfig()
+        charts.reset()
         recomputeWindow()
+        publishChartSnapshot(immediate: true)
     }
 
     func setInterval(_ seconds: Double) {
@@ -171,6 +175,9 @@ final class AppModel: ObservableObject {
         if abs(self.plotMinX - minX) > 0.5 || abs(self.plotWidth - width) > 0.5 {
             self.plotMinX = minX
             self.plotWidth = width
+            if ChartDisplay.downsamples(window: config.window) {
+                publishChartSnapshot(immediate: true)
+            }
         }
     }
 
@@ -482,15 +489,21 @@ final class AppModel: ObservableObject {
 
     private func loadRecentSamples() async {
         let now = Date()
+        let from = now.addingTimeInterval(-(6 * 60 * 60))
+        let to = now.addingTimeInterval(5)
         do {
-            let stored = try await sampleStore.load(
-                from: now.addingTimeInterval(-(6 * 60 * 60)),
-                to: now.addingTimeInterval(5)
-            )
+            let stored = try await Task.detached(priority: .utility) { [sampleStore] in
+                try await sampleStore.load(from: from, to: to)
+            }.value
             if !stored.isEmpty {
-                replaceSamples(mergingSamples(analysisSamples, with: stored))
+                let existing = analysisSamples
+                let merged = await Task.detached(priority: .utility) {
+                    mergingSamples(existing, with: stored)
+                }.value
+                replaceSamples(merged)
             }
             try await sampleStore.prune(now: now)
+            publishChartSnapshot(immediate: true)
         } catch {
             banner = "Не удалось прочитать историю проб: \(error.localizedDescription)"
             bannerIsProbeError = false
@@ -576,6 +589,9 @@ final class AppModel: ObservableObject {
         if let previous = analysisSamples.last?.tickMs, let newest = batch.map(\.tickMs).min(), newest < previous {
             combined.sort { $0.tickMs < $1.tickMs }
         }
+        if ChartDisplay.downsamples(window: config.window) {
+            charts.ingestBatch(batch, interval: config.intervalSeconds)
+        }
         replaceSamples(combined)
         Task { try? await sampleStore.append(batch) }
 
@@ -614,6 +630,21 @@ final class AppModel: ObservableObject {
             interval: config.intervalSeconds,
             thresholdMs: config.thresholdMs
         ).filter { tickMilliseconds($0.end) >= visibleStart }
+        publishChartSnapshot(immediate: false)
+    }
+
+    private func publishChartSnapshot(immediate: Bool) {
+        charts.scheduleUpdate(
+            groups: config.groups,
+            window: config.window,
+            interval: config.intervalSeconds,
+            windowStart: windowStart,
+            windowEnd: windowEnd,
+            samplesByHost: samplesByHost,
+            laneSamples: windowSamples,
+            plotWidth: plotWidth,
+            immediate: immediate
+        )
     }
 
     private func persistConfig() {
