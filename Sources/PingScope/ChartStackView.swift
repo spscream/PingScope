@@ -251,7 +251,7 @@ private struct DownsampledLatencyMarks: ChartContent {
 
     var body: some ChartContent {
         ForEach(buckets) { bucket in
-            AreaMark(
+            RectangleMark(
                 xStart: .value("Начало", bucket.start),
                 xEnd: .value("Конец", bucket.end),
                 yStart: .value("Мин", bucket.minMs),
