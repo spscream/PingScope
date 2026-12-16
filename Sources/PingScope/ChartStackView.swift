@@ -151,28 +151,7 @@ struct ChartStackView: View {
                         }
                     }
                 } else {
-                    ForEach(data.rttBuckets) { bucket in
-                        AreaMark(
-                            xStart: .value("Начало", bucket.start),
-                            xEnd: .value("Конец", bucket.end),
-                            yStart: .value("Мин", bucket.minMs),
-                            yEnd: .value("Макс", bucket.maxMs)
-                        )
-                        .foregroundStyle(color.opacity(0.22))
-                        .interpolationMethod(.linear)
-                    }
-                    ForEach(data.rttAvgSeries) { segment in
-                        ForEach(segment.points) { point in
-                            LineMark(
-                                x: .value("Время", point.time),
-                                y: .value("Средн", point.rttMs),
-                                series: .value("Серия", segment.id)
-                            )
-                            .foregroundStyle(color)
-                            .lineStyle(StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
-                            .interpolationMethod(.linear)
-                        }
-                    }
+                    DownsampledLatencyMarks(buckets: data.rttBuckets, series: data.rttAvgSeries, color: color)
                 }
                 hoverRule
             }
@@ -262,6 +241,35 @@ struct ChartStackView: View {
                         .stroke(Color.white.opacity(0.14), lineWidth: 1)
                 )
         )
+    }
+}
+
+private struct DownsampledLatencyMarks: ChartContent {
+    let buckets: [ChartRTTBucketMark]
+    let series: [LatencySeries]
+    let color: Color
+
+    var body: some ChartContent {
+        ForEach(buckets) { bucket in
+            AreaMark(
+                xStart: .value("Начало", bucket.start),
+                xEnd: .value("Конец", bucket.end),
+                yStart: .value("Мин", bucket.minMs),
+                yEnd: .value("Макс", bucket.maxMs)
+            )
+            .foregroundStyle(color.opacity(0.22))
+        }
+        ForEach(series) { segment in
+            ForEach(segment.points) { point in
+                LineMark(
+                    x: .value("Время", point.time),
+                    y: .value("Средн", point.rttMs),
+                    series: .value("Серия", segment.id)
+                )
+                .foregroundStyle(color)
+                .lineStyle(StrokeStyle(lineWidth: 1.35, lineCap: .round, lineJoin: .round))
+            }
+        }
     }
 }
 

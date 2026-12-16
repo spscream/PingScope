@@ -589,9 +589,6 @@ final class AppModel: ObservableObject {
         if let previous = analysisSamples.last?.tickMs, let newest = batch.map(\.tickMs).min(), newest < previous {
             combined.sort { $0.tickMs < $1.tickMs }
         }
-        if ChartDisplay.downsamples(window: config.window) {
-            charts.ingestBatch(batch, interval: config.intervalSeconds)
-        }
         replaceSamples(combined)
         Task { try? await sampleStore.append(batch) }
 

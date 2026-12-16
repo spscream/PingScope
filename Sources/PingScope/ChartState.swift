@@ -52,7 +52,7 @@ final class ChartState: ObservableObject {
             let downsample = ChartDisplay.downsamples(window: window)
             let buckets = ChartDisplay.bucketCount(plotWidthPoints: plotWidth)
             let key = (startMs, endMs, buckets)
-            if downsample, self.cacheKey != key {
+            if downsample, cacheKey == nil || cacheKey?.startMs != startMs || cacheKey?.endMs != endMs || cacheKey?.buckets != buckets {
                 self.seriesCache.configure(
                     hosts: hostIDs,
                     windowStartMs: startMs,
