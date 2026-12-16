@@ -52,8 +52,11 @@ enum ProbeEngine {
 // MARK: - ICMP
 //
 // macOS позволяет эхо без root через datagram-сокет:
-// socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP). Контрольную сумму оставляем 0 —
-// её подставляет ядро. Если сокет не создался, вызывающий код переходит на /sbin/ping.
+// socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP). Для IPv4 ядро контрольную сумму
+// этого сокета не считает, её пишет internetChecksum в байты 2–3. У ICMPv6
+// сумма по-прежнему ядерная: IPV6_CHECKSUM со смещением 2, в пакете там ноль.
+// Darwin отдаёт каждый ответ всем таким сокетам, поэтому берём только пакет
+// с нашим identifier и sequence. Если сокет не создался — /sbin/ping.
 
 enum ICMPEcho {
     static func ping(endpoints: [Endpoint], timeout: TimeInterval) -> ProbeOutcome {
@@ -91,8 +94,9 @@ enum ICMPEcho {
         }
         applyReceiveTimeout(fd, timeout)
 
-        let sequence = UInt16.random(in: 1...UInt16.max)
-        let packet = echoPacket(type: ipv6 ? 128 : 8, sequence: sequence)
+        let identifier = UInt16.random(in: 0...UInt16.max)
+        let sequence = UInt16.random(in: 0...UInt16.max)
+        let packet = echoPacket(ipv6: ipv6, identifier: identifier, sequence: sequence)
         let started = mono()
         let sent = endpoint.withSockAddr { pointer, length in
             packet.withUnsafeBytes { raw -> Int in
@@ -125,7 +129,13 @@ enum ICMPEcho {
                 return ProbeOutcome(status: .error, rttMs: nil, message: posixMessage(error))
             }
             if count == 0 { continue }
-            let kind = classify(buffer: buffer, count: count, ipv6: ipv6)
+            let kind = classifyICMPEcho(
+                Array(buffer.prefix(count)),
+                count: count,
+                ipv6: ipv6,
+                identifier: identifier,
+                sequence: sequence
+            )
             switch kind {
             case .reply:
                 return ProbeOutcome(status: .success, rttMs: (mono() - started) * 1000, message: nil)
@@ -139,42 +149,21 @@ enum ICMPEcho {
     }
 }
 
-private enum ICMPKind {
-    case reply
-    case unreachable
-    case ignore
-}
-
-private func echoPacket(type: UInt8, sequence: UInt16) -> [UInt8] {
+private func echoPacket(ipv6: Bool, identifier: UInt16, sequence: UInt16) -> [UInt8] {
     var packet = [UInt8](repeating: 0, count: 16)
-    packet[0] = type
+    packet[0] = ipv6 ? 128 : 8
+    packet[4] = UInt8(identifier >> 8)
+    packet[5] = UInt8(truncatingIfNeeded: identifier)
     packet[6] = UInt8(sequence >> 8)
     packet[7] = UInt8(truncatingIfNeeded: sequence)
     packet[8] = 0x50
     packet[9] = 0x53
+    if !ipv6 {
+        let sum = internetChecksum(packet)
+        packet[2] = UInt8(sum >> 8)
+        packet[3] = UInt8(truncatingIfNeeded: sum)
+    }
     return packet
-}
-
-private func classify(buffer: [UInt8], count: Int, ipv6: Bool) -> ICMPKind {
-    func look(at offset: Int) -> ICMPKind {
-        guard count >= offset + 8 else { return .ignore }
-        let type = buffer[offset]
-        if ipv6 {
-            if type == 129 { return .reply }
-            if type == 1 { return .unreachable }
-        } else {
-            if type == 0 { return .reply }
-            if type == 3 { return .unreachable }
-        }
-        return .ignore
-    }
-    let direct = look(at: 0)
-    if direct != .ignore { return direct }
-    if !ipv6, count >= 28, buffer[0] >> 4 == 4 {
-        let header = Int(buffer[0] & 0x0F) * 4
-        return look(at: header)
-    }
-    return .ignore
 }
 
 // MARK: - TCP

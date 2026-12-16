@@ -1,0 +1,1 @@
+На macOS сокет SOCK_DGRAM/IPPROTO_ICMP не считает контрольную сумму ICMPv4. PingScope пишет её сам через internetChecksum в байты 2–3, а identifier и sequence сверяет в ответе: Darwin отдаёт каждый ICMP-ответ всем таким сокетам. У ICMPv6 сумму по-прежнему пишет ядро (IPV6_CHECKSUM).

@@ -363,6 +363,108 @@ final class DemoTests: XCTestCase {
     }
 }
 
+final class ICMPTests: XCTestCase {
+    func testInternetChecksumMatchesRFC1071Vector() {
+        let bytes: [UInt8] = [0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7]
+        XCTAssertEqual(internetChecksum(bytes), 0x220D)
+    }
+
+    func testInternetChecksumPadsTheOddByte() {
+        XCTAssertEqual(internetChecksum([0x00, 0x01, 0x02]), 0xFDFE)
+        XCTAssertEqual(internetChecksum([]), 0xFFFF)
+    }
+
+    func testIPv4EchoChecksumMakesThePacketSumToZero() {
+        var packet = [UInt8](repeating: 0, count: 16)
+        packet[0] = 8
+        packet[4] = 0xAB
+        packet[5] = 0xCD
+        packet[6] = 0x00
+        packet[7] = 0x01
+        packet[8] = 0x50
+        packet[9] = 0x53
+        let sum = internetChecksum(packet)
+        packet[2] = UInt8(sum >> 8)
+        packet[3] = UInt8(truncatingIfNeeded: sum)
+        XCTAssertEqual(internetChecksum(packet), 0)
+        XCTAssertEqual(packet[4], 0xAB)
+        XCTAssertEqual(packet[6], 0x00)
+    }
+
+    func testEchoReplyRequiresIdentifierAndSequence() {
+        let packet = echo(type: 0, identifier: 0x1234, sequence: 0x0007)
+        XCTAssertEqual(
+            classifyICMPEcho(packet, ipv6: false, identifier: 0x1234, sequence: 0x0007),
+            .reply
+        )
+        XCTAssertEqual(
+            classifyICMPEcho(packet, ipv6: false, identifier: 0x1234, sequence: 0x0008),
+            .ignore
+        )
+        XCTAssertEqual(
+            classifyICMPEcho(packet, ipv6: false, identifier: 0x0001, sequence: 0x0007),
+            .ignore
+        )
+    }
+
+    func testReplyBehindIPv4HeaderStillMatches() {
+        var packet = [UInt8](repeating: 0, count: 20 + 8)
+        packet[0] = 0x45
+        let echo = echo(type: 0, identifier: 0x00AA, sequence: 0x0003)
+        packet.replaceSubrange(20..<28, with: echo.prefix(8))
+        XCTAssertEqual(
+            classifyICMPEcho(packet, ipv6: false, identifier: 0x00AA, sequence: 0x0003),
+            .reply
+        )
+    }
+
+    func testV4UnreachableMatchesEmbeddedEchoAfterInnerIPHeader() {
+        var packet = [UInt8](repeating: 0, count: 8 + 24 + 8)
+        packet[0] = 3
+        packet[8] = 0x46
+        let echo = echo(type: 8, identifier: 0xBEEF, sequence: 0x0002)
+        packet.replaceSubrange(32..<40, with: echo.prefix(8))
+        XCTAssertEqual(
+            classifyICMPEcho(packet, ipv6: false, identifier: 0xBEEF, sequence: 0x0002),
+            .unreachable
+        )
+        XCTAssertEqual(
+            classifyICMPEcho(packet, ipv6: false, identifier: 0xBEEF, sequence: 0x0001),
+            .ignore
+        )
+    }
+
+    func testV6UnreachableMatchesEmbeddedEchoAfter40ByteHeader() {
+        var packet = [UInt8](repeating: 0, count: 8 + 40 + 8)
+        packet[0] = 1
+        let embedded = echo(type: 128, identifier: 0x1111, sequence: 0x2222)
+        packet.replaceSubrange(48..<56, with: embedded.prefix(8))
+        XCTAssertEqual(
+            classifyICMPEcho(packet, ipv6: true, identifier: 0x1111, sequence: 0x2222),
+            .unreachable
+        )
+        let reply = echo(type: 129, identifier: 0x1111, sequence: 0x2222)
+        XCTAssertEqual(
+            classifyICMPEcho(reply, ipv6: true, identifier: 0x1111, sequence: 0x2222),
+            .reply
+        )
+        XCTAssertEqual(
+            classifyICMPEcho(reply, ipv6: true, identifier: 0x1111, sequence: 0x0001),
+            .ignore
+        )
+    }
+
+    private func echo(type: UInt8, identifier: UInt16, sequence: UInt16) -> [UInt8] {
+        var packet = [UInt8](repeating: 0, count: 8)
+        packet[0] = type
+        packet[4] = UInt8(identifier >> 8)
+        packet[5] = UInt8(truncatingIfNeeded: identifier)
+        packet[6] = UInt8(sequence >> 8)
+        packet[7] = UInt8(truncatingIfNeeded: sequence)
+        return packet
+    }
+}
+
 final class IndependenceTests: XCTestCase {
     func testBusyHostDoesNotHoldTheOthers() {
         let config = AppConfig.fresh()
