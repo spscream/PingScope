@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Dispatch
 import Foundation
 import PingScopeCore
@@ -10,7 +14,7 @@ public enum RouteTraceEngineEvent: Equatable, Sendable {
     case statusMessage(String)
 }
 
-public final class RouteTraceCancelToken: Sendable {
+public final class RouteTraceCancelToken: @unchecked Sendable {
     private let lock = NSLock()
     private var handler: (() -> Void)?
 
@@ -51,7 +55,7 @@ enum TraceExecution {
         }
     }
 
-    static func run(_ body: @escaping () -> Void) {
+    static func run(_ body: @escaping @Sendable () -> Void) {
         queue.addOperation(body)
     }
 }
@@ -62,7 +66,7 @@ public struct SystemRouteTracer: RouteTracing {
     public func start(
         address: String,
         timeout: TimeInterval,
-        nextRound: @escaping @Sendable (_ inFlight: Set<Int>) -> [Int],
+        nextRound: @escaping @Sendable (_ inFlight: Set<Int>) async -> [Int],
         onEvent: @escaping @Sendable (RouteTraceEngineEvent) -> Void
     ) -> RouteTraceCancelToken {
         let session = RouteTraceLoop(
@@ -233,29 +237,19 @@ private enum TraceProbe {
         timeout: TimeInterval
     ) -> TraceProbeResult {
         let ipv6 = endpoint.family == AF_INET6
-        let proto: Int32 = ipv6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP
-        let fd = socket(endpoint.family, SOCK_DGRAM, proto)
+        let proto = icmpProtocol(ipv6: ipv6)
+        let fd = openDatagramSocket(family: endpoint.family, protocolNumber: proto)
         if fd < 0 {
             return .socketError("Маршрут без ICMP-сокета недоступен: \(posixMessage(errno))")
         }
-        defer { Darwin.close(fd) }
+        defer { socketClose(fd) }
 
-        var noSignal: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+        setsockoptIgnoreSIGPipe(fd)
         if ipv6 {
-            var offset: Int32 = 2
-            setsockopt(fd, IPPROTO_IPV6, IPV6_CHECKSUM, &offset, socklen_t(MemoryLayout.size(ofValue: offset)))
-            var hops = Int32(hop)
-            setsockopt(
-                fd,
-                IPPROTO_IPV6,
-                IPV6_UNICAST_HOPS,
-                &hops,
-                socklen_t(MemoryLayout.size(ofValue: hops))
-            )
+            configureICMPv6Checksum(fd)
+            setIPv6HopLimit(fd, hop: hop)
         } else {
-            var ttl = UInt8(min(hop, 255))
-            setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, socklen_t(MemoryLayout.size(ofValue: ttl)))
+            setIPv4TTL(fd, hop: hop)
         }
         applyReceiveTimeout(fd, timeout)
 

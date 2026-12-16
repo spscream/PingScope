@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Dispatch
 import Foundation
 import PingScopeCore
@@ -8,6 +12,13 @@ struct Endpoint {
     var presentation: String
     var storage: sockaddr_storage
     var length: socklen_t
+
+    init(family: Int32, presentation: String, storage: sockaddr_storage, length: socklen_t) {
+        self.family = family
+        self.presentation = presentation
+        self.storage = storage
+        self.length = length
+    }
 
     func withPort(_ port: UInt16) -> Endpoint {
         var copy = self
@@ -40,13 +51,17 @@ struct Endpoint {
         switch family {
         case .v4:
             var address = sockaddr_in()
+            #if os(macOS)
             address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            #endif
             address.sin_family = sa_family_t(AF_INET)
             guard inet_pton(AF_INET, text, &address.sin_addr) == 1 else { return nil }
             return copy(family: AF_INET, presentation: text, source: &address, length: MemoryLayout<sockaddr_in>.size)
         case .v6:
             var address = sockaddr_in6()
+            #if os(macOS)
             address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            #endif
             address.sin6_family = sa_family_t(AF_INET6)
             guard inet_pton(AF_INET6, text, &address.sin6_addr) == 1 else { return nil }
             return copy(family: AF_INET6, presentation: text, source: &address, length: MemoryLayout<sockaddr_in6>.size)
@@ -231,7 +246,7 @@ private enum SystemDNS {
     static func lookup(_ host: String) -> [Endpoint] {
         var hints = addrinfo()
         hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_DGRAM
+        hints.ai_socktype = sockTypeDatagram
         hints.ai_flags = AI_ADDRCONFIG
         var info: UnsafeMutablePointer<addrinfo>?
         let code = getaddrinfo(host, nil, &hints, &info)
@@ -271,12 +286,14 @@ private enum PublicDNS {
     private static func query(name: String, server: String, type: UInt16, timeout: TimeInterval) -> [Endpoint] {
         let id = UInt16.random(in: 0...UInt16.max)
         guard let packet = DNSMessage.encodeQuery(id: id, name: name, type: type) else { return [] }
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        let fd = openDatagramSocket(family: AF_INET, protocolNumber: 0)
         guard fd >= 0 else { return [] }
-        defer { Darwin.close(fd) }
+        defer { socketClose(fd) }
 
         var destination = sockaddr_in()
+        #if os(macOS)
         destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
         destination.sin_family = sa_family_t(AF_INET)
         destination.sin_port = in_port_t(53).bigEndian
         guard inet_pton(AF_INET, server, &destination.sin_addr) == 1 else { return [] }

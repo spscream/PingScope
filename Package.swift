@@ -16,8 +16,15 @@ let platformTargets: [Target] = [
     ),
 ]
 #else
-let platformProducts: [Product] = []
-let platformTargets: [Target] = []
+let platformProducts: [Product] = [
+    .library(name: "PingScopeProbes", targets: ["PingScopeProbes"]),
+]
+let platformTargets: [Target] = [
+    .target(
+        name: "PingScopeProbes",
+        dependencies: ["PingScopeCore"]
+    ),
+]
 #endif
 
 let package = Package(

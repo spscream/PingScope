@@ -2,15 +2,13 @@ import Foundation
 
 public struct ConfigStore: Sendable {
     public let fileURL: URL
-    private let fileManager: FileManager
 
-    public init(directory: URL, fileManager: FileManager = .default) {
+    public init(directory: URL) {
         self.fileURL = directory.appendingPathComponent("config.json")
-        self.fileManager = fileManager
     }
 
     public var fileExists: Bool {
-        fileManager.fileExists(atPath: fileURL.path)
+        FileManager.default.fileExists(atPath: fileURL.path)
     }
 
     public func load() throws -> AppConfig {
@@ -19,7 +17,7 @@ public struct ConfigStore: Sendable {
     }
 
     public func save(_ config: AppConfig) throws {
-        try fileManager.createDirectory(
+        try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )

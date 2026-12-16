@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Dispatch
 import Foundation
 import PingScopeCore
@@ -21,7 +25,7 @@ public enum ProbeExecution {
         }
     }
 
-    static func run(_ body: @escaping () -> Void) {
+    static func run(_ body: @escaping @Sendable () -> Void) {
         queue.addOperation(body)
     }
 }
@@ -102,18 +106,16 @@ enum ICMPEcho {
 
     private static func ping(endpoint: Endpoint, timeout: TimeInterval) -> ProbeOutcome {
         let ipv6 = endpoint.family == AF_INET6
-        let proto: Int32 = ipv6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP
-        let fd = socket(endpoint.family, SOCK_DGRAM, proto)
+        let proto = icmpProtocol(ipv6: ipv6)
+        let fd = openDatagramSocket(family: endpoint.family, protocolNumber: proto)
         if fd < 0 {
             return ProbeOutcome(status: .error, rttMs: nil, message: "ICMP-сокет: \(posixMessage(errno))")
         }
-        defer { Darwin.close(fd) }
+        defer { socketClose(fd) }
 
-        var noSignal: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+        setsockoptIgnoreSIGPipe(fd)
         if ipv6 {
-            var offset: Int32 = 2
-            setsockopt(fd, IPPROTO_IPV6, IPV6_CHECKSUM, &offset, socklen_t(MemoryLayout.size(ofValue: offset)))
+            configureICMPv6Checksum(fd)
         }
         applyReceiveTimeout(fd, timeout)
 
@@ -212,13 +214,12 @@ enum TCPConnect {
     }
 
     private static func connectOne(_ endpoint: Endpoint, timeout: TimeInterval) -> ProbeOutcome {
-        let fd = socket(endpoint.family, SOCK_STREAM, 0)
+        let fd = openStreamSocket(family: endpoint.family)
         if fd < 0 {
             return ProbeOutcome(status: .error, rttMs: nil, message: posixMessage(errno))
         }
-        defer { Darwin.close(fd) }
-        var noSignal: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+        defer { socketClose(fd) }
+        setsockoptIgnoreSIGPipe(fd)
         let flags = fcntl(fd, F_GETFL, 0)
         guard flags >= 0 else {
             return ProbeOutcome(status: .error, rttMs: nil, message: posixMessage(errno))
@@ -229,7 +230,7 @@ enum TCPConnect {
 
         let started = mono()
         let connected = endpoint.withSockAddr { pointer, length in
-            Darwin.connect(fd, pointer, length)
+            connect(fd, pointer, length)
         }
         if connected == 0 {
             return ProbeOutcome(status: .success, rttMs: (mono() - started) * 1000, message: nil)
@@ -286,9 +287,14 @@ private func mapConnect(_ error: Int32, rtt: Double) -> ProbeOutcome {
 enum PingProcess {
     static func ping(address: String, timeout: TimeInterval) -> ProbeOutcome {
         let ipv6 = address.contains(":")
-        let path = ipv6 ? "/sbin/ping6" : "/sbin/ping"
-        guard FileManager.default.isExecutableFile(atPath: path) else {
-            return ProbeOutcome(status: .error, rttMs: nil, message: "нет \(path)")
+        let candidates: [String]
+        #if os(macOS)
+        candidates = [ipv6 ? "/sbin/ping6" : "/sbin/ping"]
+        #else
+        candidates = ["/bin/ping", "/usr/bin/ping"]
+        #endif
+        guard let path = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            return ProbeOutcome(status: .error, rttMs: nil, message: "нет ping")
         }
         let milliseconds = max(1, Int((timeout * 1000).rounded()))
         let process = Process()
