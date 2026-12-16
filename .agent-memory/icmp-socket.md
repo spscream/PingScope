@@ -1,0 +1,1 @@
+ICMP без root на macOS в PingScope — это socket(AF_INET/AF_INET6, SOCK_DGRAM, IPPROTO_ICMP/IPPROTO_ICMPV6) с нулевой контрольной суммой: её подставляет ядро. Если сокет не открылся, приложение вызывает /sbin/ping или /sbin/ping6 аргументами -n -c 1 -W <миллисекунды>, без оболочки. На macOS -W задаётся в миллисекундах.
