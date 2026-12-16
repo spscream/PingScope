@@ -31,6 +31,15 @@ struct ContentView: View {
         .background(Theme.window)
         .navigationTitle("PingScope")
         .toolbar { toolbar }
+        .sheet(item: $model.routeHost) { host in
+            RoutePanelView(
+                host: host,
+                rows: model.routeRows,
+                statusMessage: model.routeStatusMessage,
+                showDestinationWarning: model.routeShowsDestinationWarning,
+                onClose: model.closeRoutePanel
+            )
+        }
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
             case .host(let draft):

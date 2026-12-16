@@ -99,12 +99,15 @@ struct SidebarView: View {
         .contentShape(Rectangle())
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
-        .onTapGesture(count: 2) { model.beginEdit(host) }
+        .onTapGesture(count: 2) { model.hostRowDoubleTapped(host) }
+        .onTapGesture(count: 1) { model.hostRowSingleTapped(host) }
         .onDrag { NSItemProvider(object: host.id.uuidString as NSString) }
         .onDrop(of: [UTType.utf8PlainText], isTargeted: nil) { providers in
             acceptDrop(providers, groupID: group.id, before: host.id)
         }
         .contextMenu {
+            Button("Маршрут") { model.beginRoute(host) }
+                .disabled(missing)
             Button("Изменить") { model.beginEdit(host) }
             Button("Выше") { move(host, in: group, direction: -1) }
             Button("Ниже") { move(host, in: group, direction: 1) }

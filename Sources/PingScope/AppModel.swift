@@ -17,11 +17,16 @@ final class AppModel: ObservableObject {
     @Published var plotMinX: CGFloat = 0
     @Published var plotWidth: CGFloat = 0
     @Published var sheet: EditorSheet?
+    @Published var routeHost: RouteSheetHost?
+    @Published private(set) var routeRows: [RouteHopRow] = []
+    @Published var routeStatusMessage: String?
+    @Published private(set) var routeShowsDestinationWarning = false
     @Published var groupPendingDelete: HostGroup?
 
     let isDemo: Bool
 
     private let prober: any HostProbing
+    private let routeTracer: any RouteTracing
     private let configStore: ConfigStore
     private let sampleStore: SampleStore
     private var windowSamples: [Sample] = []
@@ -32,11 +37,20 @@ final class AppModel: ObservableObject {
     private var busyHosts: Set<UUID> = []
     private var bannerIsProbeError = false
     private var bannerHostID: UUID?
+    private var routeTable = RouteTraceTable()
+    private var routeCancelToken: RouteTraceCancelToken?
+    private var routeTapTask: Task<Void, Never>?
 
-    init(prober: any HostProbing = SystemProber(), directory: URL? = nil, launchDemo: Bool? = nil) {
+    init(
+        prober: any HostProbing = SystemProber(),
+        routeTracer: any RouteTracing = SystemRouteTracer(),
+        directory: URL? = nil,
+        launchDemo: Bool? = nil
+    ) {
         let demo = launchDemo ?? CommandLine.arguments.contains("--demo")
         let now = Date()
         self.prober = prober
+        self.routeTracer = routeTracer
         self.isDemo = demo
         self.displayNow = now
         let support = directory ?? AppPaths.supportDirectory()
@@ -148,7 +162,106 @@ final class AppModel: ObservableObject {
         hoverDate = nil
     }
 
+    func hostRowSingleTapped(_ host: ProbeHost) {
+        guard normalizedAddress(host.address) != nil else { return }
+        routeTapTask?.cancel()
+        routeTapTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.beginRoute(host)
+        }
+    }
+
+    func hostRowDoubleTapped(_ host: ProbeHost) {
+        routeTapTask?.cancel()
+        routeTapTask = nil
+        beginEdit(host)
+    }
+
+    func beginRoute(_ host: ProbeHost) {
+        routeTapTask?.cancel()
+        routeTapTask = nil
+        guard normalizedAddress(host.address) != nil else { return }
+        sheet = nil
+        closeRouteTracing()
+        routeTable.reset()
+        routeRows = routeTable.rowModels()
+        routeShowsDestinationWarning = RouteTraceMarking.shouldWarnDestinationSilent(
+            destinationEchoReceived: false
+        )
+        let presentation = RouteSheetHost(
+            hostID: host.id,
+            name: host.displayName,
+            address: normalizedAddress(host.address) ?? host.address
+        )
+        routeHost = presentation
+        if isDemo {
+            routeStatusMessage = "В демо сеть не опрашивается"
+            return
+        }
+        routeStatusMessage = nil
+        let address = presentation.address
+        let timeout = config.timeoutSeconds
+        let tracer = routeTracer
+        routeCancelToken = tracer.start(
+            address: address,
+            timeout: timeout,
+            nextRound: { [weak self] inFlight in
+                await MainActor.run {
+                    guard let self else { return [] }
+                    return self.routeTable.beginRound(inFlight: inFlight)
+                }
+            },
+            onEvent: { [weak self] event in
+                Task { @MainActor in
+                    self?.handleRouteEvent(event, for: host.id)
+                }
+            }
+        )
+    }
+
+    func closeRoutePanel() {
+        closeRouteTracing()
+        routeHost = nil
+    }
+
+    private func closeRouteTracing() {
+        routeCancelToken?.cancel()
+        routeCancelToken = nil
+        routeTable.reset()
+        routeRows = []
+        routeStatusMessage = nil
+        routeShowsDestinationWarning = false
+    }
+
+    private func handleRouteEvent(_ event: RouteTraceEngineEvent, for hostID: UUID) {
+        guard routeHost?.hostID == hostID else { return }
+        switch event {
+        case .resolvedTarget:
+            if routeStatusMessage?.contains("имя") == true || routeStatusMessage?.contains("адрес") == true {
+                routeStatusMessage = nil
+            }
+        case .hopResult(let hop, let result):
+            routeTable.apply(hop: hop, result: result)
+            refreshRoutePresentation()
+        case .destinationReached(let hop):
+            routeTable.noteDestinationEcho(at: hop)
+            refreshRoutePresentation()
+        case .statusMessage(let message):
+            routeStatusMessage = message
+        }
+    }
+
+    private func refreshRoutePresentation() {
+        routeRows = routeTable.rowModels()
+        routeShowsDestinationWarning = RouteTraceMarking.shouldWarnDestinationSilent(
+            destinationEchoReceived: routeTable.destinationEchoReceived
+        )
+    }
+
     func beginAddHost(groupID: UUID? = nil) {
+        closeRoutePanel()
+        routeHost = nil
         guard let group = config.groups.first(where: { $0.id == groupID }) ?? config.groups.first else {
             beginAddGroup()
             return
@@ -170,6 +283,7 @@ final class AppModel: ObservableObject {
     }
 
     func beginEdit(_ host: ProbeHost) {
+        closeRouteTracing()
         guard let group = config.group(containing: host.id) else { return }
         sheet = .host(
             HostDraft(
@@ -208,6 +322,8 @@ final class AppModel: ObservableObject {
     }
 
     func beginAddGroup() {
+        closeRoutePanel()
+        routeHost = nil
         sheet = .group(
             GroupDraft(id: UUID(), name: "", shortName: "", segment: .custom, isNew: true)
         )
