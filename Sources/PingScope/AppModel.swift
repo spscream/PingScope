@@ -77,7 +77,7 @@ final class AppModel: ObservableObject {
             return nil
         }
         let counts = Analysis.counts(groups: config.groups, samples: windowSamples, tickMs: tick)
-            .filter { $0.total > 0 }
+            .filter { $0.answered > 0 }
         return HoverSummary(tick: date(fromMilliseconds: tick), counts: counts)
     }
 
@@ -380,6 +380,8 @@ final class AppModel: ObservableObject {
     }
 
     private func launchTick(at tick: Date) {
+        let everyone = ProbePlan.targets(in: config.groups)
+        ProbeExecution.prepare(hostCount: everyone.count)
         let hosts = ProbePlan.due(in: config.groups, busy: busyHosts)
         guard !hosts.isEmpty else { return }
         let timeout = config.timeoutSeconds

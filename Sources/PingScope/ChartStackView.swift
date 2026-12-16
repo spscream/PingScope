@@ -225,8 +225,8 @@ struct ChartStackView: View {
                 .foregroundStyle(Color.white)
             ForEach(summary.counts) { count in
                 Text(count.failed == 0
-                     ? "\(count.shortName): 0/\(count.total)"
-                     : "\(count.shortName): \(count.failed)/\(count.total) нет ответа")
+                     ? "\(count.shortName): 0/\(count.answered)"
+                     : "\(count.shortName): \(count.failed)/\(count.answered) нет ответа")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(count.failed > 0 ? Theme.loss : Theme.secondary)
             }

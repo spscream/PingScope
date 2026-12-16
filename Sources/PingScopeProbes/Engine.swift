@@ -3,12 +3,35 @@ import Dispatch
 import Foundation
 import PingScopeCore
 
+/// Отдельная очередь под блокирующие пробы. Ширина равна числу хостов,
+/// чтобы медленный таймаут не стоял в очереди перед живыми адресами и не раздувал RTT.
+public enum ProbeExecution {
+    private static let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "PingScope.probes"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 8
+        return queue
+    }()
+
+    public static func prepare(hostCount: Int) {
+        let width = max(hostCount, 1)
+        if queue.maxConcurrentOperationCount != width {
+            queue.maxConcurrentOperationCount = width
+        }
+    }
+
+    static func run(_ body: @escaping () -> Void) {
+        queue.addOperation(body)
+    }
+}
+
 public struct SystemProber: HostProbing {
     public init() {}
 
     public func probe(address: String, method: ProbeMethod, timeout: TimeInterval) async -> ProbeOutcome {
         await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            ProbeExecution.run {
                 continuation.resume(returning: ProbeEngine.probe(address: address, method: method, timeout: timeout))
             }
         }

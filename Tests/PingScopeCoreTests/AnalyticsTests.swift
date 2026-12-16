@@ -363,6 +363,67 @@ final class DemoTests: XCTestCase {
     }
 }
 
+final class MissingTickTests: XCTestCase {
+    func testHoleBetweenSuccessesIsNotLoss() {
+        let world = World.make()
+        let samples = world.tick(0) + world.tick(2)
+        let events = Analysis.events(groups: world.groups, samples: samples, interval: 1, thresholdMs: 300)
+        XCTAssertTrue(events.isEmpty)
+        XCTAssertTrue(Analysis.laneSpans(groups: world.groups, samples: samples, interval: 1).isEmpty)
+        for host in world.groups.flatMap(\.hosts) {
+            let own = samples.filter { $0.hostID == host.id }
+            let stats = Analysis.hostStats(own)
+            XCTAssertEqual(stats.sent, 2)
+            XCTAssertEqual(stats.lost, 0)
+            XCTAssertEqual(stats.lossPercent, 0)
+            XCTAssertTrue(Analysis.lossBands(for: own, interval: 1).isEmpty)
+        }
+    }
+
+    func testMissingTickSplitsLossRunsInsteadOfPaintingTheHole() {
+        let world = World.make()
+        let samples = world.tick(0, failing: Set(world.corpIDs)) + world.tick(2, failing: Set(world.corpIDs))
+        let events = Analysis.events(groups: world.groups, samples: samples, interval: 1, thresholdMs: 300)
+        XCTAssertEqual(events.count, 2)
+        XCTAssertTrue(events.allSatisfy { $0.message.contains("проблема только в корп-сегменте / VPN") })
+        XCTAssertFalse(events.contains { $0.message.contains("2 с") })
+    }
+
+    func testUnmeasuredHostIsNeitherLossNorProofTheOthersFailed() {
+        let world = World.make()
+        let sber = world.russiaIDs[2]
+        let ya = world.russiaIDs[0]
+        var samples = world.tick(0) + world.tick(2)
+        samples.append(Sample(id: UUID(), hostID: sber, tickMs: 4_000, rttMs: nil, status: .timeout))
+
+        let sberStats = Analysis.hostStats(samples.filter { $0.hostID == sber })
+        XCTAssertEqual(sberStats.sent, 3)
+        XCTAssertEqual(sberStats.lost, 1)
+        XCTAssertEqual(sberStats.lossPercent ?? -1, 100.0 / 3.0, accuracy: 0.01)
+
+        let yaStats = Analysis.hostStats(samples.filter { $0.hostID == ya })
+        XCTAssertEqual(yaStats.sent, 2)
+        XCTAssertEqual(yaStats.lost, 0)
+        XCTAssertEqual(yaStats.lossPercent, 0)
+        XCTAssertTrue(Analysis.lossBands(for: samples.filter { $0.hostID == ya }, interval: 1).isEmpty)
+
+        let hole = date(fromMilliseconds: 1_000)
+        let sberBands = Analysis.lossBands(for: samples.filter { $0.hostID == sber }, interval: 1)
+        XCTAssertEqual(sberBands.count, 1)
+        XCTAssertFalse(sberBands.contains { $0.start <= hole && hole <= $0.end })
+
+        let losses = Analysis.events(groups: world.groups, samples: samples, interval: 1, thresholdMs: 300)
+            .filter { $0.kind != .spike }
+        XCTAssertEqual(losses.map(\.message), ["sberbank.ru: одиночная потеря"])
+
+        let lanes = Analysis.laneSpans(groups: world.groups, samples: samples, interval: 1)
+        XCTAssertFalse(lanes.contains { $0.kind == .down })
+        XCTAssertEqual(lanes.filter { $0.groupID == world.russia.id }.map(\.kind), [.partial])
+        XCTAssertTrue(lanes.filter { $0.groupID == world.outside.id }.isEmpty)
+        XCTAssertTrue(lanes.filter { $0.groupID == world.corp.id }.isEmpty)
+    }
+}
+
 final class ICMPTests: XCTestCase {
     func testInternetChecksumMatchesRFC1071Vector() {
         let bytes: [UInt8] = [0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7]

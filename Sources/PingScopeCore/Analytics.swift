@@ -51,6 +51,9 @@ public struct GroupCount: Equatable, Identifiable, Sendable {
     public var segment: Segment
     public var failed: Int
     public var total: Int
+    /// Сколько адресов группы реально получили пробу на этом такте.
+    /// Ноль значит «дырка»: такт пропущен, это не успех и не потеря.
+    public var answered: Int
     public var failingHostNames: [String]
 
     public var id: UUID { groupID }
@@ -62,7 +65,8 @@ public struct GroupCount: Equatable, Identifiable, Sendable {
         segment: Segment,
         failed: Int,
         total: Int,
-        failingHostNames: [String]
+        failingHostNames: [String],
+        answered: Int? = nil
     ) {
         self.groupID = groupID
         self.name = name
@@ -71,6 +75,7 @@ public struct GroupCount: Equatable, Identifiable, Sendable {
         self.failed = failed
         self.total = total
         self.failingHostNames = failingHostNames
+        self.answered = answered ?? total
     }
 }
 
@@ -176,12 +181,17 @@ public enum Analysis {
 
     /// Доли и подсказка по одному снимку такта. Пустые группы (без адресов) не учитываются.
     public static func classification(of counts: [GroupCount]) -> (text: String, tone: LogTone) {
-        let active = counts.filter { $0.total > 0 }
-        let failing = active.filter { $0.failed > 0 }
+        let configured = counts.filter { $0.total > 0 }
+        let measured = configured.filter { $0.answered > 0 }
+        let unmeasured = configured.filter { $0.answered == 0 }
+        let failing = measured.filter { $0.failed > 0 }
         let segments = Set(failing.map(\.segment))
-        let allSegments = Set(active.map(\.segment))
+        let allSegments = Set(measured.map(\.segment))
         if failing.isEmpty {
             return ("потерь нет", .single)
+        }
+        if !unmeasured.isEmpty {
+            return ("есть потери, но часть сегментов в этот момент не опрашивалась", .mixed)
         }
         if segments.count == 1, let only = segments.first {
             switch only {
@@ -196,7 +206,7 @@ public enum Analysis {
             }
         }
         let failedHosts = failing.reduce(0) { $0 + $1.failed }
-        let totalHosts = active.reduce(0) { $0 + $1.total }
+        let totalHosts = measured.reduce(0) { $0 + $1.answered }
         let ratio = Double(failedHosts) / Double(max(totalHosts, 1))
         let everySegment = allSegments.count > 1 && segments == allSegments
         if everySegment && ratio >= 0.34 {
@@ -211,7 +221,8 @@ public enum Analysis {
     public static func groupCounts(groups: [HostGroup], tickSamples: [UUID: Sample]) -> [GroupCount] {
         groups.map { group in
             let hosts = eligibleHosts(in: group)
-            let failing = hosts.filter { host in
+            let answered = hosts.filter { tickSamples[$0.id] != nil }
+            let failing = answered.filter { host in
                 tickSamples[host.id]?.status.countsAsLoss == true
             }
             return GroupCount(
@@ -221,7 +232,8 @@ public enum Analysis {
                 segment: group.segment,
                 failed: failing.count,
                 total: hosts.count,
-                failingHostNames: failing.map(\.displayName)
+                failingHostNames: failing.map(\.displayName),
+                answered: answered.count
             )
         }
     }
@@ -371,9 +383,9 @@ public enum Analysis {
             for tick in ticks {
                 let count = groupCounts(groups: [group], tickSamples: tick.samples)[0]
                 let kind: LaneKind?
-                if count.total == 0 || count.failed == 0 {
+                if count.answered == 0 || count.failed == 0 {
                     kind = nil
-                } else if count.failed == count.total {
+                } else if count.answered == count.total && count.failed == count.total {
                     kind = .down
                 } else {
                     kind = .partial
@@ -520,7 +532,10 @@ public enum Analysis {
         if duration == 0, totalFailed == 1, let name = failingNames.first {
             return ("\(name): одиночная потеря", .single, .singleLoss)
         }
-        let head = counts.map { "\($0.shortName) \($0.failed)/\($0.total)" }.joined(separator: " · ")
+        let head = counts
+            .filter { $0.answered > 0 }
+            .map { "\($0.shortName) \($0.failed)/\($0.answered)" }
+            .joined(separator: " · ")
         let hint: String
         let tone: LogTone
         if totalFailed == 1, let name = failingNames.first {

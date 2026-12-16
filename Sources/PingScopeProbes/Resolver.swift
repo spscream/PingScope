@@ -107,6 +107,9 @@ final class HostResolver: @unchecked Sendable {
     private var systemBusy = false
     private var cache: [String: (at: Date, endpoints: [Endpoint])] = [:]
     private let cacheTTL: TimeInterval = 30
+    /// Свой поток, не пул проб: зависший getaddrinfo не занимает слот живого хоста
+    /// и не ждёт, пока тот же пул освободится.
+    private let systemQueue = DispatchQueue(label: "PingScope.system-dns", qos: .userInitiated)
 
     func resolve(_ raw: String, timeout: TimeInterval) -> [Endpoint] {
         let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -118,40 +121,24 @@ final class HostResolver: @unchecked Sendable {
         let key = host.lowercased()
         if let hit = cached(key) { return hit }
 
-        let box = EndpointBox()
-        let ready = DispatchSemaphore(value: 0)
         let budget = min(max(timeout, 0.2), 2)
-        DispatchQueue.global(qos: .userInitiated).async {
-            box.add(PublicDNS.lookup(host, timeout: min(budget, 1.5)))
-            ready.signal()
-        }
-        let systemStarted = beginSystem()
-        if systemStarted {
-            DispatchQueue.global(qos: .userInitiated).async {
-                box.add(SystemDNS.lookup(host))
+        let started = Date()
+        var found = PublicDNS.lookup(host, timeout: min(budget, 1.0))
+        let needsSystem = !found.contains { $0.family == AF_INET }
+        let remaining = budget - Date().timeIntervalSince(started)
+        if needsSystem, remaining > 0.05, beginSystem() {
+            let ready = DispatchSemaphore(value: 0)
+            let system = EndpointBox()
+            systemQueue.async {
+                system.add(SystemDNS.lookup(host))
                 self.endSystem()
                 ready.signal()
             }
-        }
-
-        let deadline = Date().addingTimeInterval(budget)
-        let signalsNeeded = systemStarted ? 2 : 1
-        var signals = 0
-        var firstIPv4: Date?
-        while signals < signalsNeeded, Date() < deadline {
-            let slice = min(0.05, max(0.01, deadline.timeIntervalSinceNow))
-            if ready.wait(timeout: .now() + slice) == .success {
-                signals += 1
+            if ready.wait(timeout: .now() + remaining) == .success {
+                found.append(contentsOf: system.snapshot())
             }
-            // IPv6-адрес сам по себе не повод стартовать пробу: после VPN он часто
-            // чёрная дыра, а запись A приходит следом. Ждём IPv4 или дедлайн.
-            if !systemStarted, signals >= 1, !box.hasAddress { break }
-            guard box.hasIPv4 else { continue }
-            if !systemStarted || signals >= signalsNeeded { break }
-            if firstIPv4 == nil { firstIPv4 = Date() }
-            if let firstIPv4, Date().timeIntervalSince(firstIPv4) >= 0.2 { break }
         }
-        let found = box.snapshot()
+        found = EndpointBox.unique(found)
         if !found.isEmpty { store(key, found) }
         return found
     }
@@ -218,8 +205,13 @@ private final class EndpointBox: @unchecked Sendable {
 
     func snapshot() -> [Endpoint] {
         lock.lock()
-        let ordered = items.sorted { rank($0) < rank($1) }
+        let copy = items
         lock.unlock()
+        return Self.unique(copy)
+    }
+
+    static func unique(_ items: [Endpoint]) -> [Endpoint] {
+        let ordered = items.sorted { rank($0) < rank($1) }
         var seen = Set<String>()
         var unique: [Endpoint] = []
         for item in ordered {
@@ -230,7 +222,7 @@ private final class EndpointBox: @unchecked Sendable {
         return unique
     }
 
-    private func rank(_ endpoint: Endpoint) -> Int {
+    private static func rank(_ endpoint: Endpoint) -> Int {
         endpoint.family == AF_INET ? 0 : 1
     }
 }
@@ -265,24 +257,15 @@ private enum PublicDNS {
             ("1.1.1.1", DNSMessage.typeAAAA),
             ("8.8.8.8", DNSMessage.typeAAAA),
         ]
-        let box = EndpointBox()
-        let ready = DispatchSemaphore(value: 0)
+        let deadline = steady() + timeout
+        var found: [Endpoint] = []
         for job in jobs {
-            DispatchQueue.global(qos: .userInitiated).async {
-                box.add(query(name: name, server: job.0, type: job.1, timeout: timeout))
-                ready.signal()
-            }
+            let remaining = deadline - steady()
+            if remaining < 0.05 { break }
+            found.append(contentsOf: query(name: name, server: job.0, type: job.1, timeout: remaining))
+            if found.contains(where: { $0.family == AF_INET }) { break }
         }
-        let deadline = Date().addingTimeInterval(timeout)
-        var signals = 0
-        while signals < jobs.count, Date() < deadline {
-            let slice = min(0.05, max(0.01, deadline.timeIntervalSinceNow))
-            if ready.wait(timeout: .now() + slice) == .success {
-                signals += 1
-            }
-            if box.hasIPv4 { break }
-        }
-        return box.snapshot()
+        return EndpointBox.unique(found)
     }
 
     private static func query(name: String, server: String, type: UInt16, timeout: TimeInterval) -> [Endpoint] {
