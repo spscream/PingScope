@@ -363,6 +363,65 @@ final class DemoTests: XCTestCase {
     }
 }
 
+final class IndependenceTests: XCTestCase {
+    func testBusyHostDoesNotHoldTheOthers() {
+        let config = AppConfig.fresh()
+        let cloudflare = ProbePlan.targets(in: config.groups).first { $0.address == "1.1.1.1" }
+        let yandex = ProbePlan.targets(in: config.groups).first { $0.address == "ya.ru" }
+        let due = ProbePlan.due(in: config.groups, busy: [cloudflare!.id])
+        XCTAssertFalse(due.contains { $0.id == cloudflare!.id })
+        XCTAssertTrue(due.contains { $0.id == yandex!.id })
+        XCTAssertEqual(due.count, ProbePlan.targets(in: config.groups).count - 1)
+    }
+
+    func testNumericAddressSkipsDNS() {
+        XCTAssertEqual(numericAddressFamily("1.1.1.1"), .v4)
+        XCTAssertEqual(numericAddressFamily("8.8.8.8"), .v4)
+        XCTAssertEqual(numericAddressFamily("[2001:4860:4860::8888]"), .v6)
+        XCTAssertEqual(numericAddressFamily("::1"), .v6)
+        XCTAssertNil(numericAddressFamily("ya.ru"))
+        XCTAssertNil(numericAddressFamily("gitlab.corp"))
+        XCTAssertNil(numericAddressFamily("1.2.3"))
+        XCTAssertNil(numericAddressFamily("01.2.3.4"))
+    }
+
+    func testLiveSampleBeatsStoredDuplicate() {
+        let host = UUID()
+        let live = sample(host, 2, .success, 10)
+        let stored = [
+            sample(host, 1, .success, 5),
+            Sample(id: UUID(), hostID: host, tickMs: 2_000, rttMs: 99, status: .timeout),
+        ]
+        let merged = mergingSamples([live], with: stored)
+        XCTAssertEqual(merged.map(\.tickMs), [1_000, 2_000])
+        XCTAssertEqual(merged[1].status, .success)
+        XCTAssertEqual(merged[1].rttMs, 10)
+    }
+
+    func testDNSQueryRoundTripPrefersTheAnswer() throws {
+        let query = try XCTUnwrap(DNSMessage.encodeQuery(id: 0xABCD, name: "ya.ru", type: DNSMessage.typeA))
+        XCTAssertEqual(query.prefix(12), [0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        var response = query
+        response[2] = 0x81
+        response[3] = 0x80
+        response[6] = 0x00
+        response[7] = 0x01
+        response.append(contentsOf: [
+            0xC0, 0x0C,
+            0x00, 0x01,
+            0x00, 0x01,
+            0x00, 0x00, 0x00, 60,
+            0x00, 0x04,
+            77, 88, 44, 55,
+        ])
+        let answer = try XCTUnwrap(DNSMessage.decode(response, expectedID: 0xABCD))
+        XCTAssertEqual(answer.rcode, 0)
+        XCTAssertEqual(answer.ipv4, ["77.88.44.55"])
+        XCTAssertTrue(answer.ipv6.isEmpty)
+        XCTAssertNil(DNSMessage.decode(response, expectedID: 0x0001))
+    }
+}
+
 private func sample(_ host: UUID, _ second: Int, _ status: SampleStatus, _ rtt: Double?) -> Sample {
     Sample(
         id: UUID(),

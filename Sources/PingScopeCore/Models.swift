@@ -393,6 +393,84 @@ public enum ProbePlan {
             group.hosts.filter { $0.enabled && normalizedAddress($0.address) != nil }
         }
     }
+
+    /// Хосты, чья прошлая проба ещё не вернулась, в этот такт не берутся.
+    /// Остальные стартуют сразу: зависший корпоративный DNS их не держит.
+    public static func due(in groups: [HostGroup], busy: Set<UUID>) -> [ProbeHost] {
+        targets(in: groups).filter { !busy.contains($0.id) }
+    }
+}
+
+public enum IPAddressFamily: Equatable, Sendable {
+    case v4
+    case v6
+}
+
+/// Числовой адрес не нужно отдавать системному DNS. После обрыва VPN резолвер
+/// часто зависает даже на `1.1.1.1`, если не сказать ему, что это уже IP.
+public func numericAddressFamily(_ raw: String) -> IPAddressFamily? {
+    var host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if host.hasPrefix("["), host.hasSuffix("]"), host.count >= 2 {
+        host.removeFirst()
+        host.removeLast()
+    }
+    if host.contains(":") {
+        return isIPv6Literal(host) ? .v6 : nil
+    }
+    return isIPv4Literal(host) ? .v4 : nil
+}
+
+private func isIPv4Literal(_ host: String) -> Bool {
+    let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4 else { return false }
+    return parts.allSatisfy { part in
+        guard part.count >= 1, part.count <= 3, part.allSatisfy(\.isNumber) else { return false }
+        if part.count > 1, part.hasPrefix("0") { return false }
+        guard let value = Int(part), (0...255).contains(value) else { return false }
+        return true
+    }
+}
+
+private func isIPv6Literal(_ host: String) -> Bool {
+    let text = host.lowercased()
+    guard text.contains(":"), !text.contains(":::") else { return false }
+    let halves = text.components(separatedBy: "::")
+    guard halves.count <= 2 else { return false }
+    func groups(_ side: String) -> [String]? {
+        if side.isEmpty { return [] }
+        let parts = side.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        if parts.contains(where: \.isEmpty) { return nil }
+        return parts
+    }
+    guard let left = groups(halves[0]) else { return false }
+    let right: [String]
+    if halves.count == 2 {
+        guard let parsed = groups(halves[1]) else { return false }
+        right = parsed
+    } else {
+        right = []
+    }
+    if halves.count == 1, left.count != 8 { return false }
+    if halves.count == 2, left.count + right.count > 7 { return false }
+    if halves.count == 2, left.isEmpty, right.isEmpty { return true }
+    return (left + right).allSatisfy { group in
+        (1...4).contains(group.count) && group.allSatisfy(\.isHexDigit)
+    }
+}
+
+/// Живые пробы перекрывают уже сохранённые с тем же хостом и тактом.
+public func mergingSamples(_ current: [Sample], with stored: [Sample]) -> [Sample] {
+    var byKey: [String: Sample] = [:]
+    for sample in stored {
+        byKey["\(sample.hostID.uuidString)|\(sample.tickMs)"] = sample
+    }
+    for sample in current {
+        byKey["\(sample.hostID.uuidString)|\(sample.tickMs)"] = sample
+    }
+    return byKey.values.sorted { lhs, rhs in
+        if lhs.tickMs != rhs.tickMs { return lhs.tickMs < rhs.tickMs }
+        return lhs.hostID.uuidString < rhs.hostID.uuidString
+    }
 }
 
 public func tickMilliseconds(_ date: Date) -> Int64 {

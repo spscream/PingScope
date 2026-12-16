@@ -21,15 +21,30 @@ enum ProbeEngine {
             return ProbeOutcome(status: .error, rttMs: nil, message: "некорректный адрес")
         }
         let timeout = min(max(timeout, 0.2), 30)
+        let started = mono()
+        let literal = numericAddressFamily(address) != nil
+        let endpoints = HostResolver.shared.resolve(address, timeout: timeout)
+        let remaining = timeout - (mono() - started)
+        if endpoints.isEmpty {
+            if literal {
+                return ProbeOutcome(status: .error, rttMs: nil, message: "некорректный адрес")
+            }
+            return ProbeOutcome(status: .dns, rttMs: nil, message: "имя не найдено")
+        }
+        guard remaining >= 0.05 else {
+            return ProbeOutcome(status: .timeout, rttMs: nil, message: nil)
+        }
         switch method {
         case .icmp:
-            let outcome = ICMPEcho.ping(address: address, timeout: timeout)
+            let outcome = ICMPEcho.ping(endpoints: endpoints, timeout: remaining)
             if outcome.status == .error {
-                return PingProcess.ping(address: address, timeout: timeout)
+                let ip = endpoints.first { $0.family == AF_INET }?.presentation ?? endpoints[0].presentation
+                let leftover = timeout - (mono() - started)
+                return PingProcess.ping(address: ip, timeout: max(0.2, leftover))
             }
             return outcome
         case .tcp(let port):
-            return TCPConnect.measure(address: address, port: port, timeout: timeout)
+            return TCPConnect.measure(endpoints: endpoints, port: port, timeout: remaining)
         }
     }
 }
@@ -41,37 +56,28 @@ enum ProbeEngine {
 // её подставляет ядро. Если сокет не создался, вызывающий код переходит на /sbin/ping.
 
 enum ICMPEcho {
-    static func ping(address: String, timeout: TimeInterval) -> ProbeOutcome {
-        var hints = addrinfo()
-        hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_DGRAM
-        var info: UnsafeMutablePointer<addrinfo>?
-        let code = getaddrinfo(address, nil, &hints, &info)
-        guard code == 0, let first = info else {
-            let message = code == 0 ? "нет адреса" : String(cString: gai_strerror(code))
-            return ProbeOutcome(status: .dns, rttMs: nil, message: message)
-        }
-        defer { freeaddrinfo(first) }
-
-        var last = ProbeOutcome(status: .error, rttMs: nil, message: "нет адреса")
-        var cursor: UnsafeMutablePointer<addrinfo>? = first
-        while let ai = cursor {
-            let family = ai.pointee.ai_family
-            if family == AF_INET || family == AF_INET6 {
-                last = ping(address: ai, timeout: timeout)
-                if last.status == .success || last.status == .timeout || last.status == .unreachable {
-                    return last
-                }
+    static func ping(endpoints: [Endpoint], timeout: TimeInterval) -> ProbeOutcome {
+        let deadline = mono() + timeout
+        var network: ProbeOutcome?
+        var lastError = ProbeOutcome(status: .error, rttMs: nil, message: "нет адреса")
+        for endpoint in endpoints {
+            let remaining = deadline - mono()
+            if remaining < 0.05 { break }
+            let outcome = ping(endpoint: endpoint, timeout: remaining)
+            if outcome.status == .success { return outcome }
+            if outcome.status == .error {
+                lastError = outcome
+            } else {
+                network = outcome
             }
-            cursor = ai.pointee.ai_next
         }
-        return last
+        return network ?? lastError
     }
 
-    private static func ping(address ai: UnsafeMutablePointer<addrinfo>, timeout: TimeInterval) -> ProbeOutcome {
-        let ipv6 = ai.pointee.ai_family == AF_INET6
+    private static func ping(endpoint: Endpoint, timeout: TimeInterval) -> ProbeOutcome {
+        let ipv6 = endpoint.family == AF_INET6
         let proto: Int32 = ipv6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP
-        let fd = socket(ai.pointee.ai_family, SOCK_DGRAM, proto)
+        let fd = socket(endpoint.family, SOCK_DGRAM, proto)
         if fd < 0 {
             return ProbeOutcome(status: .error, rttMs: nil, message: "ICMP-сокет: \(posixMessage(errno))")
         }
@@ -88,9 +94,11 @@ enum ICMPEcho {
         let sequence = UInt16.random(in: 1...UInt16.max)
         let packet = echoPacket(type: ipv6 ? 128 : 8, sequence: sequence)
         let started = mono()
-        let sent = packet.withUnsafeBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return -1 }
-            return sendto(fd, base, raw.count, 0, ai.pointee.ai_addr, ai.pointee.ai_addrlen)
+        let sent = endpoint.withSockAddr { pointer, length in
+            packet.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return sendto(fd, base, raw.count, 0, pointer, length)
+            }
         }
         if sent < 0 {
             let error = errno
@@ -172,41 +180,27 @@ private func classify(buffer: [UInt8], count: Int, ipv6: Bool) -> ICMPKind {
 // MARK: - TCP
 
 enum TCPConnect {
-    static func measure(address: String, port: Int, timeout: TimeInterval) -> ProbeOutcome {
-        let port = min(max(port, 1), 65535)
-        var hints = addrinfo()
-        hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_STREAM
-        var info: UnsafeMutablePointer<addrinfo>?
-        let code = getaddrinfo(address, String(port), &hints, &info)
-        guard code == 0, let first = info else {
-            let message = code == 0 ? "нет адреса" : String(cString: gai_strerror(code))
-            return ProbeOutcome(status: .dns, rttMs: nil, message: message)
-        }
-        defer { freeaddrinfo(first) }
-
+    static func measure(endpoints: [Endpoint], port: Int, timeout: TimeInterval) -> ProbeOutcome {
+        let port = UInt16(min(max(port, 1), 65535))
         let deadline = mono() + timeout
         var last = ProbeOutcome(status: .error, rttMs: nil, message: "нет адреса")
-        var cursor: UnsafeMutablePointer<addrinfo>? = first
-        while let ai = cursor {
+        var refused: ProbeOutcome?
+        for endpoint in endpoints {
             let remaining = deadline - mono()
-            if remaining <= 0 {
-                return ProbeOutcome(status: .timeout, rttMs: nil, message: nil)
+            if remaining < 0.05 { break }
+            let outcome = connectOne(endpoint.withPort(port), timeout: remaining)
+            if outcome.status == .success { return outcome }
+            if outcome.status == .refused {
+                refused = outcome
+                continue
             }
-            last = connectOne(ai, timeout: remaining)
-            if last.status == .success || last.status == .refused {
-                return last
-            }
-            if last.status == .timeout, ai.pointee.ai_next == nil {
-                return last
-            }
-            cursor = ai.pointee.ai_next
+            last = outcome
         }
-        return last
+        return refused ?? last
     }
 
-    private static func connectOne(_ ai: UnsafeMutablePointer<addrinfo>, timeout: TimeInterval) -> ProbeOutcome {
-        let fd = socket(ai.pointee.ai_family, SOCK_STREAM, 0)
+    private static func connectOne(_ endpoint: Endpoint, timeout: TimeInterval) -> ProbeOutcome {
+        let fd = socket(endpoint.family, SOCK_STREAM, 0)
         if fd < 0 {
             return ProbeOutcome(status: .error, rttMs: nil, message: posixMessage(errno))
         }
@@ -222,7 +216,9 @@ enum TCPConnect {
         }
 
         let started = mono()
-        let connected = Darwin.connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen)
+        let connected = endpoint.withSockAddr { pointer, length in
+            Darwin.connect(fd, pointer, length)
+        }
         if connected == 0 {
             return ProbeOutcome(status: .success, rttMs: (mono() - started) * 1000, message: nil)
         }

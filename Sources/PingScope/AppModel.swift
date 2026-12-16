@@ -29,8 +29,9 @@ final class AppModel: ObservableObject {
     private var scheduler: Task<Void, Never>?
     private var clockTask: Task<Void, Never>?
     private var didStart = false
-    private var inFlight = 0
+    private var busyHosts: Set<UUID> = []
     private var bannerIsProbeError = false
+    private var bannerHostID: UUID?
 
     init(prober: any HostProbing = SystemProber(), directory: URL? = nil, launchDemo: Bool? = nil) {
         let demo = launchDemo ?? CommandLine.arguments.contains("--demo")
@@ -336,7 +337,7 @@ final class AppModel: ObservableObject {
                 to: now.addingTimeInterval(5)
             )
             if !stored.isEmpty {
-                replaceSamples(stored)
+                replaceSamples(mergingSamples(analysisSamples, with: stored))
             }
             try await sampleStore.prune(now: now)
         } catch {
@@ -379,52 +380,34 @@ final class AppModel: ObservableObject {
     }
 
     private func launchTick(at tick: Date) {
-        guard inFlight < 2 else { return }
-        let hosts = ProbePlan.targets(in: config.groups)
+        let hosts = ProbePlan.due(in: config.groups, busy: busyHosts)
         guard !hosts.isEmpty else { return }
-        inFlight += 1
         let timeout = config.timeoutSeconds
         let prober = self.prober
-        Task { @MainActor [weak self] in
-            let batch = await Self.probeAll(hosts: hosts, timeout: timeout, tick: tick, prober: prober)
-            self?.ingest(batch)
-        }
-    }
-
-    nonisolated static func probeAll(
-        hosts: [ProbeHost],
-        timeout: TimeInterval,
-        tick: Date,
-        prober: any HostProbing
-    ) async -> [Sample] {
         let tickMs = tickMilliseconds(tick)
-        return await withTaskGroup(of: Sample.self) { group in
-            for host in hosts {
-                let address = normalizedAddress(host.address) ?? host.address
-                let method = host.probe
-                let hostID = host.id
-                group.addTask {
-                    let outcome = await prober.probe(address: address, method: method, timeout: timeout)
-                    return Sample(
-                        id: UUID(),
-                        hostID: hostID,
-                        tickMs: tickMs,
-                        rttMs: outcome.rttMs,
-                        status: outcome.status,
-                        note: outcome.message
-                    )
-                }
+        for host in hosts {
+            busyHosts.insert(host.id)
+            let address = normalizedAddress(host.address) ?? host.address
+            let method = host.probe
+            let hostID = host.id
+            Task { @MainActor [weak self] in
+                let outcome = await prober.probe(address: address, method: method, timeout: timeout)
+                guard let self else { return }
+                self.busyHosts.remove(hostID)
+                let sample = Sample(
+                    id: UUID(),
+                    hostID: hostID,
+                    tickMs: tickMs,
+                    rttMs: outcome.rttMs,
+                    status: outcome.status,
+                    note: outcome.message
+                )
+                self.ingest([sample])
             }
-            var batch: [Sample] = []
-            for await sample in group {
-                batch.append(sample)
-            }
-            return batch
         }
     }
 
     private func ingest(_ batch: [Sample]) {
-        inFlight = max(0, inFlight - 1)
         guard !batch.isEmpty else { return }
         var combined = analysisSamples
         combined.append(contentsOf: batch)
@@ -434,13 +417,18 @@ final class AppModel: ObservableObject {
         replaceSamples(combined)
         Task { try? await sampleStore.append(batch) }
 
-        if let problem = batch.first(where: { $0.status == .error || $0.status == .dns }) {
-            let name = config.host(id: problem.hostID)?.displayName ?? "Ресурс"
-            banner = "\(name): \(problem.note ?? "ошибка пробы")"
+        for sample in batch where sample.status == .error {
+            let name = config.host(id: sample.hostID)?.displayName ?? "Ресурс"
+            banner = "\(name): \(sample.note ?? "ошибка пробы")"
             bannerIsProbeError = true
-        } else if bannerIsProbeError {
+            bannerHostID = sample.hostID
+        }
+        if bannerIsProbeError,
+           let bannerHostID,
+           batch.contains(where: { $0.hostID == bannerHostID && ($0.status == .success || $0.status == .refused) }) {
             banner = nil
             bannerIsProbeError = false
+            self.bannerHostID = nil
         }
     }
 
