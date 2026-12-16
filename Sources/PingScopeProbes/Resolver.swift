@@ -112,21 +112,27 @@ struct Endpoint {
 }
 
 /// Имена резолвятся отдельно от проб. Числовой адрес не трогает DNS.
-/// Публичный DNS и системный резолвер идут параллельно: зависший VPN-DNS
-/// не блокирует ya.ru и github.com. Одновременно допускается один системный
-/// getaddrinfo, чтобы пачка имён не встала в очередь за корпоративным.
+/// Системный getaddrinfo (split DNS / VPN) главный: публичный 1.1.1.1/8.8.8.8
+/// только если системный не ответил вовремя. Для сегмента corp публичный DNS
+/// не используется. До четырёх параллельных getaddrinfo, повтор одного имени ждёт
+/// тот же полёт.
 final class HostResolver: @unchecked Sendable {
     static let shared = HostResolver()
 
     private let lock = NSLock()
-    private var systemBusy = false
     private var cache: [String: (at: Date, endpoints: [Endpoint])] = [:]
+    private var systemCache: [String: (at: Date, endpoints: [Endpoint])] = [:]
+    private var inflight: [String: SystemInflight] = [:]
     private let cacheTTL: TimeInterval = 30
-    /// Свой поток, не пул проб: зависший getaddrinfo не занимает слот живого хоста
-    /// и не ждёт, пока тот же пул освободится.
-    private let systemQueue = DispatchQueue(label: "PingScope.system-dns", qos: .userInitiated)
+    private let systemQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "PingScope.system-dns"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
 
-    func resolve(_ raw: String, timeout: TimeInterval) -> [Endpoint] {
+    func resolve(_ raw: String, timeout: TimeInterval, segment: Segment? = nil) -> [Endpoint] {
         let host = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let literal = unbracket(host)
         if let family = numericAddressFamily(literal), let endpoint = Endpoint.make(literal, family: family) {
@@ -136,26 +142,66 @@ final class HostResolver: @unchecked Sendable {
         let key = host.lowercased()
         if let hit = cached(key) { return hit }
 
+        let forbidPublic = segment == .corp
         let budget = min(max(timeout, 0.2), 2)
         let started = Date()
-        var found = PublicDNS.lookup(host, timeout: min(budget, 1.0))
-        let needsSystem = !found.contains { $0.family == AF_INET }
-        let remaining = budget - Date().timeIntervalSince(started)
-        if needsSystem, remaining > 0.05, beginSystem() {
-            let ready = DispatchSemaphore(value: 0)
-            let system = EndpointBox()
-            systemQueue.async {
-                system.add(SystemDNS.lookup(host))
-                self.endSystem()
-                ready.signal()
-            }
-            if ready.wait(timeout: .now() + remaining) == .success {
-                found.append(contentsOf: system.snapshot())
+
+        let publicBox = EndpointBox()
+        if !forbidPublic {
+            DispatchQueue.global(qos: .userInitiated).async {
+                publicBox.add(PublicDNS.lookup(host, timeout: min(budget, 1.0)))
             }
         }
-        found = EndpointBox.unique(found)
+
+        let systemEndpoints = systemLookup(host: host, key: key, timeout: budget)
+
+        let remaining = max(0, budget - Date().timeIntervalSince(started))
+        if systemEndpoints.isEmpty, !forbidPublic, remaining > 0.05 {
+            Thread.sleep(forTimeInterval: min(remaining, 0.15))
+        }
+
+        let publicEndpoints = forbidPublic ? [] : publicBox.snapshot()
+        let chosenIPs = DNSResolutionPolicy.chooseAddresses(
+            system: systemEndpoints.map(\.presentation),
+            publicDNS: publicEndpoints.map(\.presentation),
+            forbidPublicDNS: forbidPublic
+        )
+        let merged = EndpointBox.unique(systemEndpoints + publicEndpoints)
+        let found = chosenIPs.compactMap { ip in merged.first { $0.presentation == ip } }
         if !found.isEmpty { store(key, found) }
         return found
+    }
+
+    private func systemLookup(host: String, key: String, timeout: TimeInterval) -> [Endpoint] {
+        if let hit = systemCached(key) { return hit }
+
+        let flight: SystemInflight
+        lock.lock()
+        if let existing = inflight[key] {
+            flight = existing
+            lock.unlock()
+        } else {
+            let created = SystemInflight()
+            inflight[key] = created
+            lock.unlock()
+            systemQueue.addOperation { [weak self] in
+                guard let self else { return }
+                let endpoints = SystemDNS.lookup(host)
+                self.lock.lock()
+                if !endpoints.isEmpty {
+                    self.systemCache[key] = (Date(), endpoints)
+                }
+                created.result = endpoints
+                self.inflight.removeValue(forKey: key)
+                self.lock.unlock()
+                created.semaphore.signal()
+            }
+            flight = created
+        }
+
+        let wait = flight.semaphore.wait(timeout: .now() + timeout)
+        if wait == .timedOut { return systemCached(key) ?? [] }
+        return flight.result ?? systemCached(key) ?? []
     }
 
     private func unbracket(_ host: String) -> String {
@@ -180,19 +226,21 @@ final class HostResolver: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func beginSystem() -> Bool {
+    private func systemCached(_ key: String) -> [Endpoint]? {
         lock.lock()
         defer { lock.unlock() }
-        if systemBusy { return false }
-        systemBusy = true
-        return true
+        guard let hit = systemCache[key] else { return nil }
+        if Date().timeIntervalSince(hit.at) > cacheTTL {
+            systemCache[key] = nil
+            return nil
+        }
+        return hit.endpoints
     }
+}
 
-    private func endSystem() {
-        lock.lock()
-        systemBusy = false
-        lock.unlock()
-    }
+private final class SystemInflight: @unchecked Sendable {
+    let semaphore = DispatchSemaphore(value: 0)
+    var result: [Endpoint]?
 }
 
 private final class EndpointBox: @unchecked Sendable {

@@ -21,6 +21,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var routeRows: [RouteHopRow] = []
     @Published var routeStatusMessage: String?
     @Published private(set) var routeShowsDestinationWarning = false
+    @Published private(set) var resolvedTargetByHost: [UUID: String] = [:]
     @Published var groupPendingDelete: HostGroup?
 
     let isDemo: Bool
@@ -97,6 +98,21 @@ final class AppModel: ObservableObject {
 
     func stats(for hostID: UUID) -> HostStats {
         Analysis.hostStats(samplesByHost[hostID] ?? [])
+    }
+
+    func resolvedTargetSubtitle(for host: ProbeHost) -> String? {
+        guard numericAddressFamily(host.address) == nil else { return nil }
+        return resolvedTargetByHost[host.id]
+    }
+
+    func resolvedTargetTooltip(for host: ProbeHost) -> String {
+        if let subtitle = resolvedTargetSubtitle(for: host) {
+            return "\(host.displayName)\nПроба идёт на \(subtitle)"
+        }
+        if normalizedAddress(host.address) == nil {
+            return host.displayName
+        }
+        return "\(host.displayName)\n\(host.address)"
     }
 
     func startIfNeeded() {
@@ -203,9 +219,11 @@ final class AppModel: ObservableObject {
         let address = presentation.address
         let timeout = config.timeoutSeconds
         let tracer = routeTracer
+        let segment = config.group(containing: host.id)?.segment
         routeCancelToken = tracer.start(
             address: address,
             timeout: timeout,
+            segment: segment,
             nextRound: { [weak self] inFlight in
                 await MainActor.run {
                     guard let self else { return [] }
@@ -508,10 +526,19 @@ final class AppModel: ObservableObject {
             let address = normalizedAddress(host.address) ?? host.address
             let method = host.probe
             let hostID = host.id
+            let segment = config.group(containing: hostID)?.segment
             Task { @MainActor [weak self] in
-                let outcome = await prober.probe(address: address, method: method, timeout: timeout)
+                let outcome = await prober.probe(
+                    address: address,
+                    method: method,
+                    timeout: timeout,
+                    segment: segment
+                )
                 guard let self else { return }
                 self.busyHosts.remove(hostID)
+                if let target = outcome.resolvedTarget {
+                    self.resolvedTargetByHost[hostID] = target
+                }
                 let sample = Sample(
                     id: UUID(),
                     hostID: hostID,

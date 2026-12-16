@@ -33,24 +33,42 @@ public enum ProbeExecution {
 public struct SystemProber: HostProbing {
     public init() {}
 
-    public func probe(address: String, method: ProbeMethod, timeout: TimeInterval) async -> ProbeOutcome {
+    public func probe(
+        address: String,
+        method: ProbeMethod,
+        timeout: TimeInterval,
+        segment: Segment?
+    ) async -> ProbeOutcome {
         await withCheckedContinuation { continuation in
             ProbeExecution.run {
-                continuation.resume(returning: ProbeEngine.probe(address: address, method: method, timeout: timeout))
+                continuation.resume(
+                    returning: ProbeEngine.probe(
+                        address: address,
+                        method: method,
+                        timeout: timeout,
+                        segment: segment
+                    )
+                )
             }
         }
     }
 }
 
 enum ProbeEngine {
-    static func probe(address: String, method: ProbeMethod, timeout: TimeInterval) -> ProbeOutcome {
+    static func probe(
+        address: String,
+        method: ProbeMethod,
+        timeout: TimeInterval,
+        segment: Segment?
+    ) -> ProbeOutcome {
         guard normalizedAddress(address) != nil else {
             return ProbeOutcome(status: .error, rttMs: nil, message: "некорректный адрес")
         }
         let timeout = min(max(timeout, 0.2), 30)
         let started = mono()
         let literal = numericAddressFamily(address) != nil
-        let endpoints = HostResolver.shared.resolve(address, timeout: timeout)
+        let endpoints = HostResolver.shared.resolve(address, timeout: timeout, segment: segment)
+        let probeTarget = endpoints.first { $0.family == AF_INET }?.presentation ?? endpoints.first?.presentation
         let remaining = timeout - (mono() - started)
         if endpoints.isEmpty {
             if literal {
@@ -59,7 +77,7 @@ enum ProbeEngine {
             return ProbeOutcome(status: .dns, rttMs: nil, message: "имя не найдено")
         }
         guard remaining >= 0.05 else {
-            return ProbeOutcome(status: .timeout, rttMs: nil, message: nil)
+            return tagged(ProbeOutcome(status: .timeout, rttMs: nil, message: nil), target: probeTarget)
         }
         switch method {
         case .icmp:
@@ -67,13 +85,22 @@ enum ProbeEngine {
             if outcome.status == .error {
                 let ip = endpoints.first { $0.family == AF_INET }?.presentation ?? endpoints[0].presentation
                 let leftover = timeout - (mono() - started)
-                return PingProcess.ping(address: ip, timeout: max(0.2, leftover))
+                return tagged(
+                    PingProcess.ping(address: ip, timeout: max(0.2, leftover)),
+                    target: probeTarget ?? ip
+                )
             }
-            return outcome
+            return tagged(outcome, target: probeTarget)
         case .tcp(let port):
-            return TCPConnect.measure(endpoints: endpoints, port: port, timeout: remaining)
+            return tagged(TCPConnect.measure(endpoints: endpoints, port: port, timeout: remaining), target: probeTarget)
         }
     }
+}
+
+private func tagged(_ outcome: ProbeOutcome, target: String?) -> ProbeOutcome {
+    var copy = outcome
+    copy.resolvedTarget = target
+    return copy
 }
 
 // MARK: - ICMP

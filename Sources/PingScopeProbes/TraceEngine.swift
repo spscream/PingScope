@@ -34,6 +34,7 @@ public protocol RouteTracing: Sendable {
     func start(
         address: String,
         timeout: TimeInterval,
+        segment: Segment?,
         nextRound: @escaping @Sendable (_ inFlight: Set<Int>) async -> [Int],
         onEvent: @escaping @Sendable (RouteTraceEngineEvent) -> Void
     ) -> RouteTraceCancelToken
@@ -66,12 +67,14 @@ public struct SystemRouteTracer: RouteTracing {
     public func start(
         address: String,
         timeout: TimeInterval,
+        segment: Segment?,
         nextRound: @escaping @Sendable (_ inFlight: Set<Int>) async -> [Int],
         onEvent: @escaping @Sendable (RouteTraceEngineEvent) -> Void
     ) -> RouteTraceCancelToken {
         let session = RouteTraceLoop(
             address: address,
             timeout: min(max(timeout, 0.2), 30),
+            segment: segment,
             nextRound: nextRound,
             onEvent: onEvent
         )
@@ -83,6 +86,7 @@ public struct SystemRouteTracer: RouteTracing {
 private final class RouteTraceLoop: @unchecked Sendable {
     private let address: String
     private let timeout: TimeInterval
+    private let segment: Segment?
     private let nextRound: @Sendable (Set<Int>) async -> [Int]
     private let onEvent: @Sendable (RouteTraceEngineEvent) -> Void
     private let lock = NSLock()
@@ -96,11 +100,13 @@ private final class RouteTraceLoop: @unchecked Sendable {
     init(
         address: String,
         timeout: TimeInterval,
+        segment: Segment?,
         nextRound: @escaping @Sendable (Set<Int>) async -> [Int],
         onEvent: @escaping @Sendable (RouteTraceEngineEvent) -> Void
     ) {
         self.address = address
         self.timeout = timeout
+        self.segment = segment
         self.nextRound = nextRound
         self.onEvent = onEvent
     }
@@ -121,7 +127,7 @@ private final class RouteTraceLoop: @unchecked Sendable {
     private func run() async {
         while !isCancelled() {
             let literal = numericAddressFamily(address) != nil
-            endpoints = HostResolver.shared.resolve(address, timeout: timeout)
+            endpoints = HostResolver.shared.resolve(address, timeout: timeout, segment: segment)
             if endpoints.isEmpty {
                 onEvent(.statusMessage(literal ? "некорректный адрес" : "имя не найдено"))
                 try? await Task.sleep(nanoseconds: 1_000_000_000)

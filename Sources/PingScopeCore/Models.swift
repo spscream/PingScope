@@ -375,16 +375,24 @@ public struct ProbeOutcome: Equatable, Sendable {
     public var status: SampleStatus
     public var rttMs: Double?
     public var message: String?
+    /// IP, до которого дошла проба после DNS (для подсказки в интерфейсе).
+    public var resolvedTarget: String?
 
-    public init(status: SampleStatus, rttMs: Double?, message: String?) {
+    public init(status: SampleStatus, rttMs: Double?, message: String?, resolvedTarget: String? = nil) {
         self.status = status
         self.rttMs = rttMs
         self.message = message
+        self.resolvedTarget = resolvedTarget
     }
 }
 
 public protocol HostProbing: Sendable {
-    func probe(address: String, method: ProbeMethod, timeout: TimeInterval) async -> ProbeOutcome
+    func probe(
+        address: String,
+        method: ProbeMethod,
+        timeout: TimeInterval,
+        segment: Segment?
+    ) async -> ProbeOutcome
 }
 
 public enum ProbePlan {

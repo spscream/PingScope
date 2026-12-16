@@ -84,10 +84,18 @@ struct SidebarView: View {
             Circle()
                 .fill(Color(hex: host.colorHex))
                 .frame(width: 8, height: 8)
-            Text(host.displayName)
-                .font(.system(size: 13))
-                .foregroundStyle(missing || !host.enabled ? Theme.secondary : Theme.label)
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(host.displayName)
+                    .font(.system(size: 13))
+                    .foregroundStyle(missing || !host.enabled ? Theme.secondary : Theme.label)
+                    .lineLimit(1)
+                if let resolved = model.resolvedTargetSubtitle(for: host) {
+                    Text(resolved)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(Theme.secondary)
+                        .lineLimit(1)
+                }
+            }
             Spacer(minLength: 6)
             Text(statText(stats, missing: missing))
                 .font(.system(size: 11, design: .monospaced))
@@ -97,6 +105,7 @@ struct SidebarView: View {
         .opacity(host.enabled ? 1 : 0.45)
         .padding(.vertical, 2)
         .contentShape(Rectangle())
+        .help(model.resolvedTargetTooltip(for: host))
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
         .onTapGesture(count: 2) { model.hostRowDoubleTapped(host) }
