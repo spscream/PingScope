@@ -1,6 +1,7 @@
 # PingScope
 
 ![Build](https://github.com/spscream/PingScope/actions/workflows/build.yml/badge.svg)
+[![Release](https://img.shields.io/github/v/release/spscream/PingScope?include_prereleases&label=release)](https://github.com/spscream/PingScope/releases)
 
 PingScope — приложение для macOS, которое одновременно проверяет несколько адресов и показывает, совпадают ли потери. Так видно, оборвался ли весь канал, только корпоративная сеть за VPN или отдельный сегмент маршрута.
 
@@ -12,6 +13,27 @@ PingScope — приложение для macOS, которое одноврем
 - Xcode 15 или новее (Swift 5.9+). Достаточно инструментов командной строки, если в них есть SDK macOS 14.
 
 Приложение не входит в песочницу и не требует прав root. ICMP идёт через непривилегированный datagram-сокет, который macOS разрешает обычному пользователю.
+
+## Releases
+
+Готовые сборки для macOS (universal: Apple Silicon и Intel) публикуются на [GitHub Releases](https://github.com/spscream/PingScope/releases): ZIP для ручной установки и DMG со ссылкой на `/Applications`, плюс `SHA256SUMS.txt`.
+
+Выпустить версию:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Тег `v*` запускает [workflow Release](.github/workflows/release.yml): тесты, универсальная сборка, подпись ad-hoc (или Developer ID, если в репозитории заданы секреты), упаковка и публикация релиза. В теге с дефисом (`v1.0.0-beta.1`) релиз помечается как prerelease. Ручной прогон — **Actions → Release → Run workflow** (черновик prerelease).
+
+Сборки без нотаризации: при первом запуске снимите карантин или откройте через контекстное меню:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/PingScope.app
+```
+
+Либо в Finder: правый щелчок по приложению → **Открыть** → **Открыть**.
 
 ## Сборка
 

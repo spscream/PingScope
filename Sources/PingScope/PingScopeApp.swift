@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @main
@@ -15,6 +16,11 @@ struct PingScopeApp: App {
         .defaultSize(width: 1180, height: 780)
         .windowToolbarStyle(.unified(showsTitle: true))
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("О PingScope") {
+                    NSApplication.shared.orderFrontStandardAboutPanel(nil)
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Новый ресурс") { model.beginAddHost() }
                     .keyboardShortcut("n")
